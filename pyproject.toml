@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ncmp-auto"
+version = "1.0.0"
+description = "网易云音乐-音乐合伙人自动评分 CLI 工具，支持本地运行与 GitHub Actions 自动执行"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "requests>=2.31.0",
+    "cryptography>=42.0.0",
+    "PyYAML>=6.0.0",
+    "qrcode>=7.4.2",
+]
+
+[project.scripts]
+ncmp-auto = "ncmp_auto.cli:main"
+
+[project.gui-scripts]
+ncmp-auto-gui = "ncmp_auto.gui:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

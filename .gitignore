@@ -1,0 +1,20 @@
+# Sensitive local config & credentials
+config/setting.yaml
+config/setting.json
+.env
+
+# Runtime outputs
+data/
+logs/
+*.png
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/

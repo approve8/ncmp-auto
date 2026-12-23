@@ -1,0 +1,41 @@
+name: Refresh Cookie
+
+on:
+  schedule:
+    # 每周一 UTC 02:00（北京时间 10:00）检查并尝试续期登录态
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+
+jobs:
+  refresh-cookie:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Verify and refresh login state
+        env:
+          NCM_MUSIC_U: ${{ secrets.NCM_MUSIC_U }}
+          NCM_CSRF: ${{ secrets.NCM_CSRF }}
+          NCM_COOKIE: ${{ secrets.NCM_COOKIE }}
+        run: python main.py refresh
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ncmp-refresh-logs-${{ github.run_id }}
+          path: logs/
+          retention-days: 14
+          if-no-files-found: ignore

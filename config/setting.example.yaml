@@ -1,0 +1,86 @@
+# 网易云音乐-音乐合伙人自动评分配置文件示例
+# 使用方式：
+#   方式 1（推荐）：运行 GUI 点击“一键提取 Cookie”或执行 `python main.py login`
+#   方式 2：复制本文件为 config/setting.yaml，并手动填入 MUSIC_U 和 __csrf
+#   注意：环境变量优先级高于本文件（适合 GitHub Actions Secrets 注入）
+
+auth:
+  # 网易云音乐登录凭证 Cookie 中的 MUSIC_U（可通过 NCM_MUSIC_U 覆盖）
+  music_u: ""
+  # 网易云音乐登录凭证 Cookie 中的 __csrf（可通过 NCM_CSRF 覆盖）
+  csrf: ""
+  # 也可直接粘贴完整 Cookie 字符串（例如 "MUSIC_U=xxx; __csrf=yyy;"），留空即可
+  raw_cookie: ""
+  # 网页端提取的 MUSIC_U 本身长期有效，默认关闭自动续期以避免产生 token/refresh 400 警告
+  auto_refresh: false
+  # 即使开启 auto_refresh，也至少间隔多少小时才调用一次续期接口
+  refresh_interval_hours: 72.0
+
+strategy:
+  # 是否自动完成额外评定任务（直至当天计分上限）
+  enable_extra: true
+  # 每日基础评定最多提交数量（通常平台每日基础任务为 5 首）
+  base_daily_limit: 5
+  # 每日额外评定最多提交数量（默认 5 基础 + 15 额外 = 20 首/天）
+  extra_daily_limit: 15
+  # 评分范围（1~5 整数，建议保持 3~5 以贴近大众均分并避免极端误差无积分）
+  score_min: 3
+  score_max: 5
+  # 评分权重（可选，长度需等于 score_max - score_min + 1；留空则使用默认策略）
+  # 例如 score_min=3, score_max=5 时，[0.25, 0.5, 0.25] 表示 3分25%、4分50%、5分25%
+  score_weights: [0.25, 0.5, 0.25]
+  # 每次评定前的基础试听延时（秒），采用居中三角分布，更贴近真人听歌节奏
+  delay_min_sec: 20.0
+  delay_max_sec: 38.0
+  # 首首歌提交前是否也模拟试听等待（防止刚打开任务立刻秒评）
+  first_delay_enabled: true
+  # 非首首歌触发“完整试听/长停顿”的概率（0~1）与额外停顿秒数
+  long_pause_prob: 0.20
+  long_pause_min_sec: 12.0
+  long_pause_max_sec: 35.0
+  # 防连号同分上限：连续出现 N 次同分后下一首避开该分值（0 表示不限制）
+  max_consecutive_same_score: 3
+  # 是否随机打乱待评歌曲提交顺序
+  shuffle_works: true
+  # 启动随机抖动上限（秒，0 表示不等待；定时任务/Actions 可设为 480 以避免准点打卡）
+  startup_jitter_max_sec: 0.0
+  # 连续评定未受理多少次后触发熔断中止（0 表示不限制）
+  max_consecutive_failures: 2
+  # 触发风控码（8821/-462/460/405）后的本地冷却保护时长（小时）
+  risk_cooldown_hours: 12.0
+  # 评定提交附带的标签（通常留空即可）
+  tags: []
+  custom_tags: []
+  # 评定评论内容（留空表示不发评论）
+  comment: ""
+  # 是否同步到云圈
+  sync_yun_circle: false
+  # 演练模式：true 时仅拉取任务并模拟评分，不实际调用提交接口
+  dry_run: false
+
+api:
+  # 网易云音乐接口地址（一般无需修改）
+  account_url: "https://music.163.com/weapi/w/nuser/account/get"
+  refresh_url: "https://music.163.com/weapi/login/token/refresh"
+  qr_key_url: "https://music.163.com/weapi/login/qrcode/unikey"
+  qr_check_url: "https://music.163.com/weapi/login/qrcode/client/login"
+  daily_task_url: "https://interface.music.163.com/weapi/music/partner/daily/task/get"
+  extra_task_url: "https://interface.music.163.com/api/music/partner/extra/wait/evaluate/work/list"
+  partner_home_url: "https://interface.music.163.com/weapi/music/partner/home/get"
+  interact_report_url: "https://interface.music.163.com/weapi/partner/resource/interact/report"
+  evaluate_url: "https://interface.music.163.com/weapi/music/partner/work/evaluate"
+  timeout_sec: 15
+  retries: 2
+  user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+storage:
+  # 历史记录与周报状态目录（北京时间 UTC+8）
+  data_dir: "data"
+
+logging:
+  # 日志级别：DEBUG / INFO / WARNING / ERROR
+  level: "INFO"
+  log_dir: "logs"
+  log_file: "ncmp_auto.log"
+  max_bytes: 2097152
+  backup_count: 5
