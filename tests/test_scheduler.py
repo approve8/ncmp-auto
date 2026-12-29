@@ -224,6 +224,27 @@ class TestAutostart(unittest.TestCase):
                 self.assertFalse(disable_autostart("TestVal"))
                 self.assertFalse(query_autostart("TestVal").enabled)
 
+    def test_all_accounts_flag_roundtrip(self) -> None:
+        from ncmp_auto.scheduler import build_autostart_command, build_task_xml, parse_autostart_command
+
+        cmd = build_autostart_command(
+            mode="gui",
+            delay_sec=20,
+            auto_close=True,
+            all_accounts=True,
+            project_dir=Path("C:/tmp/proj"),
+            pythonw_path=Path("C:/tmp/pythonw.exe"),
+        )
+        parsed = parse_autostart_command(cmd)
+        self.assertTrue(parsed.all_accounts)
+        xml_text = build_task_xml(
+            "09:30",
+            project_dir=Path("C:/tmp/proj"),
+            pythonw_path=Path("C:/tmp/pythonw.exe"),
+            all_accounts=True,
+        )
+        self.assertIn("--all-accounts", xml_text)
+
 
 if __name__ == "__main__":
     unittest.main()

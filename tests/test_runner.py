@@ -532,6 +532,442 @@ class TestTaskRunner(unittest.TestCase):
             self.assertFalse(r405.success)
             self.assertTrue(r405.skipped_abnormal)
 
+    def test_parse_daily_task_detects_server_three_dimensions(self) -> None:
+        raw = {
+            "code": 200,
+            "data": {
+                "id": 999,
+                "works": [
+                    {
+                        "completed": False,
+                        "work": {
+                            "id": 777,
+                            "name": "3D Track",
+                            "authorName": "Singer",
+                            "dimensions": [
+                                {"dimensionId": "d1", "name": "词曲"},
+                                {"dimensionId": "d2", "name": "编曲"},
+                                {"dimensionId": "d3", "name": "演唱"},
+                            ],
+                        },
+                    }
+                ],
+            },
+        }
+        parsed = parse_daily_task(raw)
+        self.assertTrue(parsed.works[0].is_multi_dimension)
+        self.assertEqual([d["name"] for d in parsed.works[0].dimensions], ["词曲", "编曲", "演唱"])
+        self.assertEqual(parsed.works[0].dimensions[0]["id"], "d1")
+        self.assertEqual(parsed.works[0].dimensions[0]["from_server"], "true")
+
+    def test_runner_skips_rest_day_and_force_run_overrides(self) -> None:
+        from ncmp_auto.storage import now_cst
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_config(tmp, enable_extra=False, base_limit=2)
+            store = ProgressStore(tmp)
+            today_str = now_cst().strftime("%Y-%m-%d")
+            store.set_day_plan(today_str, "manual_skip")
+
+            client = mock.Mock()
+            client.music_u = "fake_u"
+            client.csrf = "fake_csrf"
+            runner = TaskRunner(cfg, client, RatingStrategy(cfg.strategy, rng=random.Random(0)), store, sleep_fn=lambda _: None)
+
+            skipped = runner.run()
+            self.assertEqual(skipped.exit_code, EXIT_OK)
+            self.assertTrue(skipped.skipped_by_plan)
+            self.assertEqual(client.get_account_info.call_count, 0)
+
+            client.get_account_info.return_value = AccountInfo(user_id="42", nickname="Tester")
+            client.refresh_token.return_value = ("fake_u", "fake_csrf")
+            client.get_daily_task.return_value = DailyTaskInfo(
+                task_id="t1",
+                completed=False,
+                works=[PartnerWork(task_id="t1", work_id="w1", song_name="S1")],
+            )
+            client.evaluate_work.return_value = EvaluateReceipt(code=200, message="ok", success=True)
+            forced = runner.run(force_run=True)
+            self.assertFalse(forced.skipped_by_plan)
+            self.assertEqual(forced.base_submitted, 1)
+
+    def test_runner_random_skip_hits_and_persists_3d_scores(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_skip = _make_config(tmp, enable_extra=False)
+            cfg_skip.strategy.random_skip_enabled = True
+            cfg_skip.strategy.random_skip_prob = 1.0
+            cfg_skip.strategy.max_skip_days_per_week = 2
+            store_skip = ProgressStore(tmp)
+            client_skip = mock.Mock(music_u="u", csrf="c")
+            s_skip = TaskRunner(cfg_skip, client_skip, RatingStrategy(cfg_skip.strategy, rng=random.Random(1)), store_skip, sleep_fn=lambda _: None).run()
+            self.assertTrue(s_skip.skipped_by_plan)
+            self.assertEqual(client_skip.get_account_info.call_count, 0)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_3d = _make_config(tmp, enable_extra=False, base_limit=2)
+            cfg_3d.strategy.enable_multi_dimension = True
+            cfg_3d.strategy.multi_dim_prob = 1.0
+            store_3d = ProgressStore(tmp)
+            client_3d = mock.Mock(music_u="u", csrf="c")
+            client_3d.get_account_info.return_value = AccountInfo(user_id="42", nickname="Tester")
+            client_3d.refresh_token.return_value = ("u", "c")
+            client_3d.get_daily_task.return_value = DailyTaskInfo(
+                task_id="t1",
+                completed=False,
+                works=[PartnerWork(task_id="t1", work_id="w3d", song_name="3D Song")],
+            )
+            client_3d.evaluate_work.return_value = EvaluateReceipt(code=200, message="ok", success=True)
+            s_3d = TaskRunner(cfg_3d, client_3d, RatingStrategy(cfg_3d.strategy, rng=random.Random(5)), store_3d, sleep_fn=lambda _: None).run()
+            self.assertEqual(s_3d.multi_dim_submitted, 1)
+            recs = store_3d.load_records()
+            self.assertIsNotNone(recs[0].dimension_scores)
+            self.assertEqual(list((recs[0].dimension_scores or {}).keys()), ["词曲", "编曲", "演唱"])
+
+    def test_per_account_risk_cooldown_isolation(self) -> None:
+        from ncmp_auto.config import upsert_cookie_account
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ProgressStore(tmp)
+            cfg_a = _make_config(tmp, enable_extra=False)
+            upsert_cookie_account(cfg_a, music_u="ua", csrf="ca", name="A", user_id="42", nickname="UserA")
+            store.set_risk_cooldown("42", "UserA", 12.0, "captcha")
+
+            client_a = mock.Mock(music_u="ua", csrf="ca")
+            s_a = TaskRunner(cfg_a, client_a, RatingStrategy(cfg_a.strategy), store, sleep_fn=lambda _: None).run()
+            self.assertEqual(s_a.exit_code, EXIT_RISK_CONTROL)
+            self.assertTrue(s_a.cooldown_blocked)
+            self.assertEqual(client_a.get_account_info.call_count, 0)
+
+            cfg_b = _make_config(tmp, enable_extra=False)
+            upsert_cookie_account(cfg_b, music_u="ub", csrf="cb", name="B", user_id="99", nickname="UserB")
+            client_b = mock.Mock(music_u="ub", csrf="cb")
+            client_b.get_account_info.return_value = AccountInfo(user_id="99", nickname="UserB")
+            client_b.refresh_token.return_value = ("ub", "cb")
+            client_b.get_daily_task.return_value = DailyTaskInfo(task_id="t2", completed=True)
+            s_b = TaskRunner(cfg_b, client_b, RatingStrategy(cfg_b.strategy), store, sleep_fn=lambda _: None).run()
+            self.assertEqual(s_b.exit_code, EXIT_OK)
+            self.assertFalse(s_b.cooldown_blocked)
+
+    def test_fetch_status_snapshot_and_sanitize_payload(self) -> None:
+        from ncmp_auto.api import PartnerHomeInfo, fetch_status_snapshot, sanitize_inspect_payload
+
+        client = mock.Mock()
+        client.get_account_info.return_value = AccountInfo(user_id="1", nickname="Tester")
+        client.get_daily_task.return_value = DailyTaskInfo(task_id="t1", completed=True, weekly_score=10.0)
+        client.get_partner_home_info.return_value = PartnerHomeInfo(
+            period=45, week=3, weekly_score=69.0, period_score=280.0
+        )
+        client.get_extra_works.return_value = [
+            PartnerWork(task_id="t1", work_id="e1", completed=False),
+            PartnerWork(task_id="t1", work_id="e2", completed=True),
+        ]
+        snap = fetch_status_snapshot(client)
+        self.assertEqual(snap.account.nickname, "Tester")
+        self.assertEqual(snap.weekly_score, 69.0)
+        self.assertEqual(snap.period_score, 280.0)
+        self.assertEqual(snap.period_anchor, (45, 3))
+        self.assertEqual(snap.extra_count, 1)
+
+        sanitized = sanitize_inspect_payload(
+            {
+                "code": 200,
+                "MUSIC_U": "abcdef1234567890",
+                "nested": {"cellphone": "13800138000", "safe": "ok"},
+            }
+        )
+        self.assertEqual(sanitized["code"], 200)
+        self.assertNotIn("1234567890", sanitized["MUSIC_U"])
+        self.assertNotIn("13800138000", sanitized["nested"]["cellphone"])
+        self.assertEqual(sanitized["nested"]["safe"], "ok")
+
+    def test_run_all_accounts_skips_expired_and_finishes_healthy(self) -> None:
+        from ncmp_auto.config import upsert_cookie_account
+        from ncmp_auto.runner import run_all_accounts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_config(tmp, enable_extra=False, base_limit=2)
+            upsert_cookie_account(cfg, music_u="u_bad", csrf="c1", name="Bad", user_id="1", nickname="Bad")
+            upsert_cookie_account(cfg, music_u="u_ok", csrf="c2", name="Good", user_id="2", nickname="Good", set_active=False)
+            store = ProgressStore(tmp)
+
+            def _factory(_c, acc):
+                cli = mock.Mock(music_u=acc.music_u, csrf=acc.csrf)
+                if acc.user_id == "1":
+                    cli.get_account_info.side_effect = AuthExpiredError("301", code=301)
+                else:
+                    cli.get_account_info.return_value = AccountInfo(user_id="2", nickname="Good")
+                    cli.refresh_token.return_value = ("u_ok", "c2")
+                    cli.get_daily_task.return_value = DailyTaskInfo(
+                        task_id="t2",
+                        completed=False,
+                        works=[PartnerWork(task_id="t2", work_id="w2", song_name="Good Song")],
+                    )
+                    cli.evaluate_work.return_value = EvaluateReceipt(code=200, message="ok", success=True)
+                return cli
+
+            sleeps: list[float] = []
+            batch = run_all_accounts(
+                cfg,
+                store,
+                client_factory=_factory,
+                sleep_fn=sleeps.append,
+                inter_account_delay_min_sec=10.0,
+                inter_account_delay_max_sec=10.0,
+            )
+            self.assertEqual(batch.exit_code, EXIT_OK)
+            self.assertEqual(batch.error_accounts, 1)
+            self.assertEqual(batch.total_base, 1)
+            self.assertEqual(len(batch.summaries), 2)
+            self.assertEqual(sleeps, [10.0])
+
+    def test_cross_process_run_lock_blocks_duplicate_execution(self) -> None:
+        from ncmp_auto.locks import TaskRunLock
+        from ncmp_auto.runner import EXIT_LOCKED, OUTCOME_PROTECTED_STOP, run_all_accounts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_config(tmp, enable_extra=False)
+            store = ProgressStore(tmp)
+            client = mock.Mock(music_u="fake_u", csrf="fake_csrf")
+            with TaskRunLock(tmp, entry="other-cli", account_label="Other"):
+                summary = TaskRunner(cfg, client, RatingStrategy(cfg.strategy), store, sleep_fn=lambda _: None).run()
+                self.assertEqual(summary.exit_code, EXIT_LOCKED)
+                self.assertEqual(summary.outcome, OUTCOME_PROTECTED_STOP)
+                self.assertTrue(summary.lock_blocked)
+                self.assertEqual(client.get_account_info.call_count, 0)
+
+                batch = run_all_accounts(cfg, store, client_factory=lambda _c, _a: client, sleep_fn=lambda _: None)
+                self.assertEqual(batch.exit_code, EXIT_LOCKED)
+                self.assertEqual(batch.outcome, OUTCOME_PROTECTED_STOP)
+
+    def test_write_operation_never_retries_and_halts_as_needs_verify(self) -> None:
+        import requests
+        from ncmp_auto.api import NeteasePartnerClient, WriteOutcomeUncertainError
+        from ncmp_auto.runner import EXIT_NEEDS_VERIFY, OUTCOME_NEEDS_VERIFY
+
+        # 1. Read request retries; write request MUST NOT retry and raises WriteOutcomeUncertainError
+        cli = NeteasePartnerClient(api_config=AppConfig().api, music_u="u", csrf="c")
+        cli.api_config.retries = 2
+        with mock.patch.object(cli.session, "post", side_effect=requests.Timeout("timed out")) as post_mock:
+            with self.assertRaises(WriteOutcomeUncertainError):
+                cli.evaluate_work(task_id="t1", work_id="w1", score=4)
+            self.assertEqual(post_mock.call_count, 1)
+
+        with mock.patch.object(cli.session, "post", side_effect=requests.ConnectionError("dropped")) as post_mock:
+            with self.assertRaises(Exception):
+                cli.get_daily_task_raw()
+            self.assertEqual(post_mock.call_count, 3)
+
+        # 2. TaskRunner immediately stops subsequent submissions on WriteOutcomeUncertainError
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_config(tmp, enable_extra=False, base_limit=5)
+            store = ProgressStore(tmp)
+            client = mock.Mock(music_u="fake_u", csrf="fake_csrf")
+            client.get_account_info.return_value = AccountInfo(user_id="42", nickname="Tester")
+            client.refresh_token.return_value = ("fake_u", "fake_csrf")
+            client.get_daily_task.return_value = DailyTaskInfo(
+                task_id="t1",
+                completed=False,
+                works=[
+                    PartnerWork(task_id="t1", work_id="w1", song_name="S1"),
+                    PartnerWork(task_id="t1", work_id="w2", song_name="S2"),
+                ],
+            )
+            client.evaluate_work.side_effect = WriteOutcomeUncertainError("write timeout", task_id="t1", work_id="w1")
+            summary = TaskRunner(cfg, client, RatingStrategy(cfg.strategy), store, sleep_fn=lambda _: None).run()
+            self.assertEqual(summary.exit_code, EXIT_NEEDS_VERIFY)
+            self.assertEqual(summary.outcome, OUTCOME_NEEDS_VERIFY)
+            self.assertTrue(summary.needs_manual_verify)
+            self.assertEqual(client.evaluate_work.call_count, 1)
+            recs = store.load_records()
+            self.assertEqual(recs[0].receipt_code, -2)
+
+    def test_dry_run_strictly_isolated_from_formal_state_and_refresh(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_config(tmp, enable_extra=False, base_limit=2)
+            cfg.auth.auto_refresh = True
+            store = ProgressStore(tmp)
+            store.update_account_state(
+                "42",
+                "Tester",
+                last_run_cst="2026-12-20 09:00:00",
+                last_refresh_cst="2026-12-20 09:00:00",
+                last_weekly_score=50.0,
+                score_week_id="2026-W51",
+            )
+            client = mock.Mock(music_u="fake_u", csrf="fake_csrf")
+            client.get_account_info.return_value = AccountInfo(user_id="42", nickname="Tester")
+            client.get_daily_task.return_value = DailyTaskInfo(
+                task_id="t1",
+                completed=False,
+                weekly_score=99.0,
+                works=[PartnerWork(task_id="t1", work_id="w1", song_name="Dry Song")],
+            )
+            summary = TaskRunner(cfg, client, RatingStrategy(cfg.strategy), store, sleep_fn=lambda _: None).run(dry_run=True)
+            self.assertEqual(summary.exit_code, EXIT_OK)
+            self.assertEqual(client.refresh_token.call_count, 0)
+            self.assertEqual(client.evaluate_work.call_count, 0)
+            acc = store.load_state()["accounts"]["42"]
+            self.assertEqual(acc["last_run_cst"], "2026-12-20 09:00:00")
+            self.assertEqual(acc["last_refresh_cst"], "2026-12-20 09:00:00")
+            self.assertEqual(acc["last_weekly_score"], 50.0)
+            self.assertEqual(acc["daily_counts"], {})
+            recs = store.load_records()
+            self.assertEqual(len(recs), 1)
+            self.assertTrue(recs[0].dry_run)
+
+    def test_offline_mock_client_and_partial_success_outcome(self) -> None:
+        from ncmp_auto.api import OfflineMockPartnerClient
+        from ncmp_auto.runner import OUTCOME_PARTIAL_SUCCESS, OUTCOME_PROTECTED_STOP
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_config(tmp, enable_extra=True, base_limit=5, extra_limit=5)
+            cfg.auth.music_u = ""
+            cfg.auth.csrf = ""
+            store = ProgressStore(tmp)
+            offline = OfflineMockPartnerClient()
+            s_off = TaskRunner(cfg, offline, RatingStrategy(cfg.strategy), store, sleep_fn=lambda _: None).run(dry_run=True)
+            self.assertEqual(s_off.exit_code, EXIT_OK)
+            self.assertGreater(s_off.base_submitted, 0)
+            self.assertTrue(all(r.dry_run for r in store.load_records()))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_config(tmp, enable_extra=False, base_limit=3)
+            cfg.strategy.max_consecutive_failures = 5
+            store = ProgressStore(tmp)
+            client = mock.Mock(music_u="u", csrf="c")
+            client.get_account_info.return_value = AccountInfo(user_id="42", nickname="Tester")
+            client.refresh_token.return_value = ("u", "c")
+            client.get_daily_task.return_value = DailyTaskInfo(
+                task_id="t1",
+                completed=False,
+                works=[
+                    PartnerWork(task_id="t1", work_id="w1", song_name="S1"),
+                    PartnerWork(task_id="t1", work_id="w2", song_name="S2"),
+                ],
+            )
+            client.evaluate_work.side_effect = [
+                EvaluateReceipt(code=200, message="ok", success=True),
+                EvaluateReceipt(code=400, message="bad", success=False),
+            ]
+            s_part = TaskRunner(cfg, client, RatingStrategy(cfg.strategy), store, sleep_fn=lambda _: None).run()
+            self.assertEqual(s_part.outcome, OUTCOME_PARTIAL_SUCCESS)
+            self.assertIn("部分成功", s_part.message)
+
+            cfg_cb = _make_config(tmp, enable_extra=False, base_limit=3)
+            cfg_cb.strategy.max_consecutive_failures = 1
+            client.evaluate_work.side_effect = [EvaluateReceipt(code=400, message="bad", success=False)]
+            s_cb = TaskRunner(cfg_cb, client, RatingStrategy(cfg_cb.strategy), ProgressStore(tmp + "_cb"), sleep_fn=lambda _: None).run()
+            self.assertEqual(s_cb.outcome, OUTCOME_PROTECTED_STOP)
+
+    def test_runner_config_snapshot_and_decomposed_helpers(self) -> None:
+        from ncmp_auto.execution import (
+            EXIT_NEEDS_VERIFY,
+            OUTCOME_NEEDS_VERIFY,
+            OUTCOME_SKIPPED,
+            RunSummary,
+            evaluate_preflight_guards,
+            finalize_single_run_summary,
+            handle_run_exception,
+        )
+        from ncmp_auto.api import WriteOutcomeUncertainError
+        from ncmp_auto.storage import now_cst
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = _make_config(tmp, enable_extra=False, base_limit=2)
+            store = ProgressStore(tmp)
+            client = mock.Mock(music_u="fake_u", csrf="fake_csrf")
+            runner = TaskRunner(cfg, client, RatingStrategy(cfg.strategy), store, sleep_fn=lambda _: None)
+            # Mutating external cfg after constructing TaskRunner MUST NOT affect runner.config
+            cfg.strategy.base_daily_limit = 99
+            self.assertEqual(runner.config.strategy.base_daily_limit, 2)
+
+            # Direct unit test of evaluate_preflight_guards for manual_skip
+            today = now_cst().strftime("%Y-%m-%d")
+            store.set_day_plan(today, "manual_skip")
+            blocked = evaluate_preflight_guards(
+                config=runner.config,
+                store=store,
+                strategy=runner.strategy,
+                summary=RunSummary(dry_run=False),
+                effective_dry_run=False,
+                ignore_cooldown=False,
+                force_run=False,
+                active_uid=None,
+                eff_scope=None,
+                legacy_scopes=(),
+                strict_empty=False,
+            )
+            self.assertIsNotNone(blocked)
+            assert blocked is not None
+            self.assertEqual(blocked.outcome, OUTCOME_SKIPPED)
+
+            # Direct unit test of handle_run_exception
+            err_sum = handle_run_exception(
+                WriteOutcomeUncertainError("timeout", work_id="wx"),
+                RunSummary(dry_run=False),
+                runner.config,
+                store,
+                multi_dim_count=1,
+            )
+            self.assertEqual(err_sum.exit_code, EXIT_NEEDS_VERIFY)
+            self.assertEqual(err_sum.outcome, OUTCOME_NEEDS_VERIFY)
+            self.assertEqual(err_sum.multi_dim_submitted, 1)
+
+            # Direct unit test of finalize_single_run_summary
+            fin = finalize_single_run_summary(
+                RunSummary(base_submitted=2, extra_submitted=1, base_completed=True),
+                effective_dry_run=False,
+                multi_dim_count=1,
+            )
+            self.assertEqual(fin.exit_code, EXIT_OK)
+            self.assertIn("执行完成", fin.message)
+            self.assertIn("三维度 1 次", fin.message)
+
+    def test_preflight_guard_uses_configured_target_period_score(self) -> None:
+        from ncmp_auto.execution.guards import evaluate_preflight_guards
+        from ncmp_auto.runner import RunSummary
+        from ncmp_auto.storage import now_cst
+        from ncmp_auto.strategy import RatingStrategy
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ProgressStore(tmp)
+            today = now_cst().strftime("%Y-%m-%d")
+            window = store.get_period_window(offset=0, ref_date=today)
+            # Mark all future days after today as skipped so remaining_rate_days = 0
+            future_skips = {
+                d: "auto_skip"
+                for wk in window.weeks
+                for d in wk
+                if d >= today
+            }
+            store.set_bulk_day_plans(future_skips)
+            # Official score is 400 (>= 330 default qualification, but < custom 450 target)
+            store.update_account_state(
+                "1001",
+                "Tester",
+                last_period_score=400.0,
+                last_period_index=window.period_index,
+            )
+
+            cfg = AppConfig()
+            cfg.strategy.target_period_score = 450.0
+            blocked = evaluate_preflight_guards(
+                config=cfg,
+                store=store,
+                strategy=RatingStrategy(cfg.strategy),
+                summary=RunSummary(dry_run=False),
+                effective_dry_run=False,
+                ignore_cooldown=False,
+                force_run=False,
+                active_uid="1001",
+                eff_scope=None,
+                legacy_scopes=(),
+                strict_empty=False,
+            )
+            # Guard must exempt today's auto_skip and flip it to auto_rate to reach 450
+            self.assertIsNone(blocked)
+            self.assertEqual(store.get_day_plan(today), "auto_rate")
+
 
 if __name__ == "__main__":
     unittest.main()

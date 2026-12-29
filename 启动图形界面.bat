@@ -8,6 +8,21 @@ if /I "%~1"=="--check" (
     set "CHECK_ONLY=1"
 )
 
+set "CACHE_DIR=%~dp0logs"
+set "CACHE_FILE=%CACHE_DIR%\.gui_python.cache"
+
+rem Fast path: reuse cached pythonw.exe path without spawning probe subprocesses
+if "%CHECK_ONLY%"=="0" if exist "%CACHE_FILE%" (
+    set "CACHED_PY="
+    set /p CACHED_PY=<"%CACHE_FILE%"
+    if defined CACHED_PY (
+        if exist "!CACHED_PY!" (
+            start "" "!CACHED_PY!" "%~dp0gui.pyw" %*
+            exit /b 0
+        )
+    )
+)
+
 set "FOUND_PY="
 
 rem 1. Local virtualenv
@@ -59,6 +74,9 @@ set "LAUNCH_PY=%FOUND_PY%"
 if exist "%FOUND_DIR%pythonw.exe" (
     set "LAUNCH_PY=%FOUND_DIR%pythonw.exe"
 )
+
+if not exist "%CACHE_DIR%" mkdir "%CACHE_DIR%" >nul 2>&1
+>"%CACHE_FILE%" echo(%LAUNCH_PY%
 
 if "%CHECK_ONLY%"=="1" (
     echo SELECTED_GUI_PYTHON=%LAUNCH_PY%

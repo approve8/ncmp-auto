@@ -23,6 +23,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -43,8 +44,16 @@ class CookieExtractError(RuntimeError):
     """Base error for browser/clipboard Cookie extraction failures."""
 
 
+class CookieExtractLaunchError(CookieExtractError):
+    """Raised when the browser executable fails to launch or exits before CDP is ready."""
+
+
 class CookieExtractCancelled(CookieExtractError):
     """Raised when the user cancels or closes the login browser before completion."""
+
+
+class CookieExtractBrowserClosed(CookieExtractCancelled):
+    """Raised when the login browser window closes before MUSIC_U is obtained."""
 
 
 class CookieExtractTimeout(CookieExtractError):
@@ -135,8 +144,39 @@ def extract_cookies_from_text(text: str) -> tuple[str, str]:
     return "", ""
 
 
-def find_chromium_browsers() -> list[BrowserCandidate]:
-    """Discover installed Chromium-based browsers (Edge / Chrome) on this machine."""
+def _read_windows_app_path(exe_name: str) -> list[str]:
+    """Read Windows App Paths registry entries for a browser executable."""
+    if sys.platform != "win32":
+        return []
+    paths: list[str] = []
+    try:
+        import winreg
+    except ImportError:
+        return paths
+
+    subkey = rf"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}"
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive, subkey) as key:
+                value, _ = winreg.QueryValueEx(key, None)
+                if isinstance(value, str) and value.strip():
+                    paths.append(value.strip().strip('"'))
+        except OSError:
+            continue
+    return paths
+
+
+_BROWSER_CACHE: list[BrowserCandidate] | None = None
+
+
+def find_chromium_browsers(force_refresh: bool = False) -> list[BrowserCandidate]:
+    """Discover installed Chromium-based browsers on this machine (preferring Chrome over Edge)."""
+    global _BROWSER_CACHE
+    if not force_refresh and _BROWSER_CACHE is not None:
+        valid = [c for c in _BROWSER_CACHE if c.path.is_file()]
+        if valid:
+            return list(valid)
+
     candidates: list[BrowserCandidate] = []
     seen: set[str] = set()
 
@@ -156,16 +196,36 @@ def find_chromium_browsers() -> list[BrowserCandidate]:
     pf86 = os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")
     local = os.environ.get("LOCALAPPDATA", "")
 
-    _add("Microsoft Edge", os.path.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"))
-    _add("Microsoft Edge", os.path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"))
-    _add("Microsoft Edge", shutil.which("msedge"))
-
+    # Prefer Google Chrome first (avoids Windows 11 Edge Startup Boost process delegation)
     _add("Google Chrome", os.path.join(pf, "Google", "Chrome", "Application", "chrome.exe"))
     _add("Google Chrome", os.path.join(pf86, "Google", "Chrome", "Application", "chrome.exe"))
     if local:
         _add("Google Chrome", os.path.join(local, "Google", "Chrome", "Application", "chrome.exe"))
+    for reg_path in _read_windows_app_path("chrome.exe"):
+        _add("Google Chrome", reg_path)
     _add("Google Chrome", shutil.which("chrome") or shutil.which("google-chrome"))
 
+    _add("Microsoft Edge", os.path.join(pf86, "Microsoft", "Edge", "Application", "msedge.exe"))
+    _add("Microsoft Edge", os.path.join(pf, "Microsoft", "Edge", "Application", "msedge.exe"))
+    if local:
+        _add("Microsoft Edge", os.path.join(local, "Microsoft", "Edge", "Application", "msedge.exe"))
+    for reg_path in _read_windows_app_path("msedge.exe"):
+        _add("Microsoft Edge", reg_path)
+    _add("Microsoft Edge", shutil.which("msedge"))
+
+    _add("Brave Browser", os.path.join(pf, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"))
+    _add("Brave Browser", os.path.join(pf86, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"))
+    if local:
+        _add("Brave Browser", os.path.join(local, "BraveSoftware", "Brave-Browser", "Application", "brave.exe"))
+    for reg_path in _read_windows_app_path("brave.exe"):
+        _add("Brave Browser", reg_path)
+
+    if local:
+        _add("Chromium", os.path.join(local, "Chromium", "Application", "chrome.exe"))
+    _add("Chromium", os.path.join(pf, "Chromium", "Application", "chrome.exe"))
+
+    if candidates:
+        _BROWSER_CACHE = list(candidates)
     return candidates
 
 
@@ -341,19 +401,92 @@ class _LoopbackWebSocket:
 def _extract_netease_cookies_from_cdp(cookies: list[dict[str, Any]]) -> tuple[str, str]:
     music_u = ""
     csrf = ""
+    fallback_u = ""
+    fallback_csrf = ""
     for item in cookies:
         if not isinstance(item, dict):
             continue
         domain = str(item.get("domain") or "").lower().lstrip(".")
-        if domain != "music.163.com" and not domain.endswith(".music.163.com"):
-            continue
         name = str(item.get("name") or "")
         value = str(item.get("value") or "")
-        if name == "MUSIC_U" and value:
-            music_u = value
-        elif name == "__csrf" and value:
-            csrf = value
-    return music_u, csrf
+        if not value:
+            continue
+        if domain == "music.163.com" or domain.endswith(".music.163.com"):
+            if name == "MUSIC_U":
+                music_u = value
+            elif name == "__csrf":
+                csrf = value
+        elif domain == "163.com" or domain.endswith(".163.com"):
+            if name == "MUSIC_U" and not fallback_u:
+                fallback_u = value
+            elif name == "__csrf" and not fallback_csrf:
+                fallback_csrf = value
+    return music_u or fallback_u, csrf or fallback_csrf
+
+
+def _fetch_cookies_from_cdp(ws: _LoopbackWebSocket, port: int) -> list[dict[str, Any]]:
+    """Query cookies via browser Storage.getCookies with page-target Network.getAllCookies fallback."""
+    merged: list[dict[str, Any]] = []
+    primary_err: CookieExtractError | None = None
+    try:
+        result = ws.cdp_call("Storage.getCookies")
+        raw = result.get("cookies") if isinstance(result, dict) else []
+        if isinstance(raw, list):
+            merged.extend(c for c in raw if isinstance(c, dict))
+    except CookieExtractError as exc:
+        primary_err = exc
+
+    music_u, _csrf = _extract_netease_cookies_from_cdp(merged)
+    if music_u:
+        return merged
+
+    page_ws_urls: list[str] = []
+    try:
+        targets = _http_get_json_no_proxy(port, "/json/list", timeout=1.5)
+        if isinstance(targets, list):
+            for target in targets:
+                if (
+                    isinstance(target, dict)
+                    and target.get("type") == "page"
+                    and target.get("webSocketDebuggerUrl")
+                ):
+                    page_ws_urls.append(str(target["webSocketDebuggerUrl"]))
+    except Exception:
+        pass
+
+    fallback_succeeded = False
+    for page_ws_url in page_ws_urls:
+        pws: _LoopbackWebSocket | None = None
+        try:
+            pws = _LoopbackWebSocket(page_ws_url, timeout=3.0)
+            for method in ("Network.getAllCookies", "Storage.getCookies"):
+                try:
+                    res = pws.cdp_call(method)
+                    raw = res.get("cookies") if isinstance(res, dict) else []
+                    if isinstance(raw, list):
+                        merged.extend(c for c in raw if isinstance(c, dict))
+                        fallback_succeeded = True
+                except CookieExtractError:
+                    continue
+        except Exception:
+            continue
+        finally:
+            if pws is not None:
+                pws.close()
+
+    if primary_err is not None and not fallback_succeeded and not merged:
+        raise primary_err
+    return merged
+
+
+def _is_cdp_endpoint_alive(port: int) -> bool:
+    for path in ("/json/version", "/json/list"):
+        try:
+            _http_get_json_no_proxy(port, path, timeout=1.0)
+            return True
+        except Exception:
+            continue
+    return False
 
 
 def _wait_for_cdp_ws_url(
@@ -362,11 +495,13 @@ def _wait_for_cdp_ws_url(
     stop_event: threading.Event,
     deadline: float,
 ) -> str:
+    exited_at: float | None = None
     while time.monotonic() < deadline:
         if stop_event.is_set():
             raise CookieExtractCancelled("已取消浏览器登录")
-        if proc.poll() is not None:
-            raise CookieExtractCancelled("登录浏览器已关闭")
+        exit_code = proc.poll()
+        if exit_code is not None and exited_at is None:
+            exited_at = time.monotonic()
         try:
             info = _http_get_json_no_proxy(port, "/json/version", timeout=1.5)
             ws_url = str(info.get("webSocketDebuggerUrl") or "") if isinstance(info, dict) else ""
@@ -382,9 +517,18 @@ def _wait_for_cdp_ws_url(
                         return str(target["webSocketDebuggerUrl"])
         except Exception:
             pass
+        if exited_at is not None and (time.monotonic() - exited_at) >= 2.0:
+            raise CookieExtractLaunchError(
+                f"浏览器启动后立即退出或未开启调试接口 (退出码={exit_code})。常见原因：\n"
+                "1. Edge 开启了“启动增强/后台运行”复用了已有进程（建议改选 Chrome，或在任务管理器结束所有 msedge.exe 后重试）；\n"
+                "2. 安全软件/防火墙拦截了本地调试端口；\n"
+                "3. 也可直接使用下方“从剪贴板一键识别并保存”。"
+            )
         if stop_event.wait(0.35):
             raise CookieExtractCancelled("已取消浏览器登录")
-    raise CookieExtractTimeout("等待浏览器调试端口就绪超时")
+    raise CookieExtractTimeout(
+        "等待浏览器调试接口就绪超时，可能被安全软件拦截或浏览器未响应。建议切换浏览器或使用剪贴板导入。"
+    )
 
 
 def _cleanup_browser(ws: _LoopbackWebSocket | None, proc: subprocess.Popen[Any] | None, profile_dir: str) -> None:
@@ -457,16 +601,24 @@ def extract_cookie_via_browser(
                 f"--user-data-dir={profile_dir}",
                 "--no-first-run",
                 "--no-default-browser-check",
+                "--no-service-autorun",
+                "--password-store=basic",
+                "--disable-background-mode",
                 "--disable-default-apps",
                 "--disable-extensions",
+                "--disable-features=TranslateUI",
+                "--new-window",
                 "--window-size=1100,760",
                 login_url,
             ]
-            proc = subprocess.Popen(
-                args,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
+            try:
+                proc = subprocess.Popen(
+                    args,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            except OSError as exc:
+                raise CookieExtractLaunchError(f"无法启动浏览器 ({chosen.path}): {exc}") from exc
             ws_url = _wait_for_cdp_ws_url(cdp_port, proc, stop, min(deadline, time.monotonic() + 20.0))
         else:
             info = _http_get_json_no_proxy(cdp_port, "/json/version", timeout=3.0)
@@ -482,18 +634,17 @@ def extract_cookie_via_browser(
         while time.monotonic() < deadline:
             if stop.is_set():
                 raise CookieExtractCancelled("已取消浏览器登录")
-            if proc is not None and proc.poll() is not None:
-                raise CookieExtractCancelled("登录浏览器已关闭")
 
             try:
-                result = ws.cdp_call("Storage.getCookies")
+                raw_cookies = _fetch_cookies_from_cdp(ws, cdp_port)
             except CookieExtractError:
-                if proc is not None and proc.poll() is not None:
-                    raise CookieExtractCancelled("登录浏览器已关闭")
+                if proc is not None and proc.poll() is not None and not _is_cdp_endpoint_alive(cdp_port):
+                    raise CookieExtractBrowserClosed(
+                        "检测到登录浏览器窗口已关闭，但尚未获取到登录凭证（MUSIC_U）。"
+                    )
                 raise
 
-            raw_cookies = result.get("cookies") if isinstance(result, dict) else []
-            music_u, csrf = _extract_netease_cookies_from_cdp(raw_cookies if isinstance(raw_cookies, list) else [])
+            music_u, csrf = _extract_netease_cookies_from_cdp(raw_cookies)
             if music_u:
                 if csrf or grace_checked:
                     return ExtractedCookies(
@@ -507,6 +658,11 @@ def extract_cookie_via_browser(
                 if stop.wait(1.5):
                     raise CookieExtractCancelled("已取消浏览器登录")
                 continue
+
+            if proc is not None and proc.poll() is not None and not _is_cdp_endpoint_alive(cdp_port):
+                raise CookieExtractBrowserClosed(
+                    "检测到登录浏览器窗口已关闭，但尚未获取到登录凭证（MUSIC_U）。"
+                )
 
             if stop.wait(poll_interval_sec):
                 raise CookieExtractCancelled("已取消浏览器登录")

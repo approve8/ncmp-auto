@@ -57,6 +57,23 @@ strategy:
   sync_yun_circle: false
   # 演练模式：true 时仅拉取任务并模拟评分，不实际调用提交接口
   dry_run: false
+  # 是否启用“随机某天不打分”拟人休息策略（也可在 GUI「评定日历」按期手动点选）
+  random_skip_enabled: true
+  # 每日随机跳过不打分的概率（0~1，默认 0.15 即约 15%）
+  random_skip_prob: 0.15
+  # 每周最多随机休息天数上限（默认 2 天，确保每期 4 周至少评 20 天 ≈ 460 分，稳妥高于 320 分保级线）
+  max_skip_days_per_week: 2
+  # 本期目标积分（用于评定日历“按目标分数规划”、达标状态提示与随机休息护栏下限）
+  target_period_score: 340
+  # 是否启用三维度歌曲拟人评定与日历输出（优先自动识别接口返回的多维度字段）
+  enable_multi_dimension: true
+  # 当列表接口未显式下发维度结构时的三维度拟人评定比例（0~1；0=仅接口显式返回时启用，默认 0.35）
+  multi_dim_prob: 0.35
+  # 默认三维度名称（接口返回官方维度名称时自动优先采用接口名称）
+  multi_dimension_names: ["词曲", "编曲", "演唱"]
+  # 三维度歌曲额外思考停顿秒数区间（真实用户评三个维度耗时更长）
+  multi_dim_extra_delay_min_sec: 4.0
+  multi_dim_extra_delay_max_sec: 11.0
 
 api:
   # 网易云音乐接口地址（一般无需修改）
@@ -84,3 +101,7 @@ logging:
   log_file: "ncmp_auto.log"
   max_bytes: 2097152
   backup_count: 5
+
+# 多账号 Cookie 管理（由 GUI「管理 Cookie」弹窗或 `python main.py accounts` 自动维护，通常无需手动编辑）
+# active_account_id: ""
+# accounts: []

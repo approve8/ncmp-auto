@@ -10,10 +10,15 @@ import threading
 import unittest
 from pathlib import Path
 
+from unittest import mock
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from ncmp_auto.cookie_extractor import (
+    CookieExtractLaunchError,
     _WS_GUID,
+    _extract_netease_cookies_from_cdp,
+    _wait_for_cdp_ws_url,
     extract_cookie_via_browser,
     extract_cookies_from_text,
     find_chromium_browsers,
@@ -62,9 +67,18 @@ def _ws_send_server_text(sock: socket.socket, text: str) -> None:
 class _FakeCdpServer:
     """Minimal local loopback HTTP `/json/version` + RFC 6455 CDP server."""
 
-    def __init__(self, cookies: list[dict[str, str]]) -> None:
+    def __init__(
+        self,
+        cookies: list[dict[str, str]],
+        *,
+        fail_storage_get_cookies: bool = False,
+        serve_page_target: bool = False,
+    ) -> None:
         self.cookies = cookies
+        self.fail_storage_get_cookies = fail_storage_get_cookies
+        self.serve_page_target = serve_page_target
         self.closed_via_cdp = False
+        self.page_fallback_called = False
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._sock.bind(("127.0.0.1", 0))
         self.port = int(self._sock.getsockname()[1])
@@ -121,7 +135,29 @@ class _FakeCdpServer:
                 conn.sendall(resp)
                 return
 
+            if req_line.startswith("GET /json/list"):
+                targets = (
+                    [
+                        {
+                            "type": "page",
+                            "webSocketDebuggerUrl": f"ws://127.0.0.1:{self.port}/devtools/page/fake",
+                        }
+                    ]
+                    if self.serve_page_target
+                    else []
+                )
+                body = json.dumps(targets).encode("utf-8")
+                resp = (
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode("ascii")
+                    + body
+                )
+                conn.sendall(resp)
+                return
+
             if headers.get("upgrade", "").lower() == "websocket":
+                is_page = "/devtools/page/" in req_line
                 key = headers["sec-websocket-key"]
                 accept = base64.b64encode(hashlib.sha1((key + _WS_GUID).encode("ascii")).digest()).decode("ascii")
                 conn.sendall(
@@ -137,6 +173,18 @@ class _FakeCdpServer:
                     call_id = msg.get("id")
                     method = msg.get("method")
                     if method == "Storage.getCookies":
+                        if self.fail_storage_get_cookies and not is_page:
+                            _ws_send_server_text(
+                                conn,
+                                json.dumps({"id": call_id, "error": {"code": -32601, "message": "not found"}}),
+                            )
+                        else:
+                            _ws_send_server_text(
+                                conn,
+                                json.dumps({"id": call_id, "result": {"cookies": self.cookies}}),
+                            )
+                    elif method == "Network.getAllCookies":
+                        self.page_fallback_called = True
                         _ws_send_server_text(
                             conn,
                             json.dumps({"id": call_id, "result": {"cookies": self.cookies}}),
@@ -232,6 +280,50 @@ class TestBrowserDiscoveryAndCdpLoopback(unittest.TestCase):
             self.assertTrue(server.closed_via_cdp)
         finally:
             server.stop()
+
+    def test_page_target_network_get_all_cookies_fallback(self) -> None:
+        cookies = [
+            {"domain": ".163.com", "name": "MUSIC_U", "value": "u_from_page_fallback"},
+            {"domain": ".music.163.com", "name": "__csrf", "value": "csrf_from_page"},
+        ]
+        server = _FakeCdpServer(cookies, fail_storage_get_cookies=True, serve_page_target=True)
+        server.start()
+        try:
+            extracted = extract_cookie_via_browser(
+                port=server.port,
+                launch_browser=False,
+                timeout_sec=10.0,
+                poll_interval_sec=0.1,
+            )
+            self.assertEqual(extracted.music_u, "u_from_page_fallback")
+            self.assertEqual(extracted.csrf, "csrf_from_page")
+            self.assertTrue(server.page_fallback_called)
+        finally:
+            server.stop()
+
+    def test_premature_browser_exit_raises_launch_error(self) -> None:
+        import time
+
+        fake_proc = mock.Mock()
+        fake_proc.poll.return_value = 0
+        stop_ev = threading.Event()
+        with self.assertRaises(CookieExtractLaunchError):
+            _wait_for_cdp_ws_url(
+                port=1,  # unused port
+                proc=fake_proc,
+                stop_event=stop_ev,
+                deadline=time.monotonic() + 5.0,
+            )
+
+    def test_163_domain_fallback_only_when_music_163_missing(self) -> None:
+        u, c = _extract_netease_cookies_from_cdp(
+            [
+                {"domain": ".163.com", "name": "MUSIC_U", "value": "parent_u"},
+                {"domain": ".music.163.com", "name": "MUSIC_U", "value": "exact_u"},
+                {"domain": ".163.com", "name": "__csrf", "value": "parent_csrf"},
+            ]
+        )
+        self.assertEqual((u, c), ("exact_u", "parent_csrf"))
 
 
 if __name__ == "__main__":

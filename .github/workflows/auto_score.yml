@@ -14,6 +14,10 @@ on:
         description: "仅完成基础任务，跳过额外评定"
         type: boolean
         default: false
+      upload_debug_artifacts:
+        description: "仅在排查问题时手动开启：上传脱敏后的周报摘要文件（绝不上传原始日志或 Cookie）"
+        type: boolean
+        default: false
 
 jobs:
   run-partner:
@@ -51,17 +55,17 @@ jobs:
           NCM_ENABLE_EXTRA: ${{ inputs.no_extra && 'false' || 'true' }}
         run: python main.py run
 
-      - name: Publish weekly summary
+      - name: Publish redacted weekly summary
         if: always()
-        run: python main.py stats --markdown >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          python main.py stats --markdown > weekly_summary.md
+          cat weekly_summary.md >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Upload logs and stats artifacts
-        if: always()
+      - name: Upload redacted summary artifact (opt-in only)
+        if: always() && inputs.upload_debug_artifacts == true
         uses: actions/upload-artifact@v4
         with:
-          name: ncmp-auto-logs-${{ github.run_id }}
-          path: |
-            logs/
-            data/
-          retention-days: 30
+          name: ncmp-auto-summary-${{ github.run_id }}
+          path: weekly_summary.md
+          retention-days: 7
           if-no-files-found: ignore

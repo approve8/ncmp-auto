@@ -6,7 +6,13 @@
 
 ## 功能特性
 
-- **桌面图形界面（GUI）**：基于 Python 内置 `tkinter` + `ttk` 开发，无需额外重型依赖，支持一键扫码登录、可视化配置、实时彩色日志、安全停止任务、周报与历史表格浏览及接口原始 JSON 排障。
+- **桌面图形界面（GUI）**：基于 Python 内置 `tkinter` + `ttk`（`clam` 现代皮肤）构建，采用「左侧导航栏 + 顶部状态栏 + 右侧卡片内容区」结构，支持**浅色 / 深色模式**一键切换、高 DPI 自适应、窗口位置/大小记忆与未保存配置提醒。按页面拆分为 `src/ncmp_auto/ui/` 模块（保留 `gui.py` 兼容入口），包含 8 个页面（首页控制台 / 账号管理 / 评定日历 / 数据统计 / 历史记录 / 定时任务 / 诊断中心 / 系统设置）。
+- **多账号管理与批量顺序评定**：支持保存、切换、并发检测多个账号 Cookie，并提供 `--all-accounts` 与 GUI 一键按安全间隔顺序评定全部账号（单号失效/冷却不阻塞其余账号）。
+- **4 周按期日历与保级护栏**：支持随机某天休息与 28 天日历可视化点选、官方本期累计积分同步，并在预计期末低于 330 分安全线时自动豁免随机休息。
+- **三维度拟人评定**：自动识别服务端多维度结构，并支持在评定日历与历史记录中展示词曲/编曲/演唱三维度明细。
+- **防损坏与导出排障**：YAML/JSON 全链路原子写盘 + 跨进程文件锁 + `state.json.bak` 滚动备份；`state.json` 损坏时明确报错并提示用户确认恢复（不静默清空）；`history.jsonl` 自动修复末尾换行防重复加载；支持按歌名实时搜索与一键导出 Excel 兼容 CSV（`utf-8-sig`）；接口排障与日志/异常统一自动脱敏。
+- **运行安全与演练隔离**：本地跨进程互斥锁（`ncmp_run.lock`）防止重复启动；写请求（提交评定/播放上报/续期）禁止自动重试，结果未知时立即停止并提示「结果待核对」；演练模式严禁续期或修改正式状态；内置 `--offline-sim` 完全离线模拟演练。
+- **精确历史周报与隐私保护**：按北京时间 ISO 周保存和查询积分快照（以稳定 `userId` 为键，避免同名覆盖）；无历史快照时显示“暂无数据”；敏感环境变量不会意外写入 YAML；GitHub Actions 默认不上传原始 `logs/` 与 `data/`。
 - **模块化架构**：清晰拆分为 `crypto` / `config` / `api` / `strategy` / `storage` / `runner` / `cli` / `gui`，方便维护和二次开发。
 - **双模式登录与续期**：主打**Cookie 一键提取**（自动打开独立临时 Edge/Chrome 登录并提取凭证，或从剪贴板智能识别 Cookie / cURL / fetch / JSON），彻底绕过模拟扫码 `8821` 风控；也保留手动配置与终端扫码选项，并在执行任务前自动续期。
 - **灵活的评分策略**：默认完成每日基础任务 + 额外评定至上限，可自由配置评分范围（1~5）、评分权重、随机延时、额外任务开关、标签/评论、云圈同步以及 `dry-run` 演练模式。
@@ -57,11 +63,16 @@
   ```
 - **开箱即用扫码二维码**：内置纯 Python 二维码生成引擎（ISO/IEC 18004），无需额外安装 `qrcode` 即可在弹窗和终端中直接显示可扫描二维码。
 
-GUI 包含四个标签页：
-1. **任务控制台**：状态总览卡片、快捷开关（演练模式 / 额外评定 / 自动续期）、开始/安全停止任务与实时彩色日志。
-2. **账号与策略配置**：可视化编辑 Cookie（支持脱敏显示/隐藏与完整 Cookie 一键解析）、评分范围与权重、随机延时、评论及云圈同步，并保存到 `config/setting.yaml`。
-3. **周报与历史记录**：按周切换查看统计摘要、历史评定表格，支持一键复制 Markdown 周报。
-4. **接口排障**：一键拉取并复制每日任务接口原始 JSON。
+GUI 包含八个现代化页面（支持浅色/深色主题与窗口记忆）：
+1. **首页控制台**：5 张状态总览卡片（当前账号 / 今日任务状态 / 本周积分 / 本期积分 / 下次计划运行，未知项严格显示“暂无数据”）、实时进度条与倒计时、开始/停止/只读预览/离线模拟/检查状态操作、最近一次运行结果卡片及支持分级着色与筛选的实时日志。
+2. **账号管理**：全页多账号脱敏表格、并发检测有效性、新增/切换/重命名/删除与凭证快捷导入（保留独立管理弹窗）。
+3. **评定日历**：基于单个 `Canvas` 渲染 4 周 / 28 天圆角差量日历，统一区分已完成/休息/必评/计划评/未执行/异常颜色，支持鼠标悬停摘要、显示当前计划来源，修改整期计划前弹出二次确认，右侧输出三维度明细。
+   - **目标分数设置与按目标规划**：可在评定日历顶部或「系统设置」中自定义并持久化「本期目标分数」（配置项 `strategy.target_period_score` / 环境变量 `NCM_TARGET_PERIOD_SCORE`）。点击「按目标分数规划」后自动带入已保存目标，弹窗实时预览“至少需评几天 / 规划评几天、休几天 / 预计期末积分”，确认后写入「必评 / 休息」并同步保存目标分数；日历达标提示与运行时随机休息护栏均以该目标分数为基准。积分为估算值，实际以官方结算为准。
+4. **数据统计**：KPI 摘要卡片、纯矢量 `Canvas` 每日趋势柱状图与按 ISO 周积分快照折线图（无快照时严格空状态）、周报摘要与一键复制 Markdown。
+5. **历史记录**：支持日期范围、账号、正式/演练模式筛选、实时搜索、分页渲染、单行详情与导出 Excel 兼容 CSV。
+6. **定时任务**：一键开关 Windows 开机自启动与任务计划程序（支持 `--all-accounts` 多账号顺序评定）。
+7. **诊断中心**：本地存储与互斥锁健康检查（只读、不显示明文凭证）、从备份恢复状态、离线模拟自检与脱敏接口 JSON 排障。
+8. **系统设置**：外观主题（浅色/深色）与窗口位置记忆、基础评分策略、拟人节奏风控保护及随机休息/三维度配置，含未保存修改提醒。
 
 ## 快速开始
 
@@ -115,13 +126,15 @@ python main.py run
 | --- | --- |
 | `python main.py login [--mode browser|qr] [--save-qr path] [--timeout 180]` | 登录获取并保存 Cookie（默认浏览器一键提取） |
 | `python main.py refresh` | 校验并尝试刷新登录态 Cookie |
-| `python main.py status` | 查看账号昵称、今日任务完成状态与本地提交计数 |
-| `python main.py run [--dry-run] [--no-extra] [--no-refresh] [--max-extra N] [--debug]` | 执行每日基础与额外评定任务 |
-| `python main.py stats [--week 2026-W52] [--markdown]` | 查看本地周积分与评定统计报告 |
-| `python main.py inspect` | 打印每日任务接口原始 JSON 结构（用于排障） |
-| `python main.py autostart status|enable|disable [--mode gui|silent] [--delay 25] [--no-auto-close]` | 管理 Windows 开机自启动（无需管理员权限） |
-| `python main.py schedule status|enable|disable [--time 09:30] [--jitter 300] [--no-catch-up]` | 管理 Windows 本地每日定时任务（无需管理员权限） |
-| `python main.py gui [--config PATH] [--debug] [--auto-run] [--auto-close] [--startup-delay N]` | 启动桌面图形化窗口界面 |
+| `python main.py status [--account ID] [--all-accounts]` | 查看当前账号或并发查询全部账号状态一览 |
+| `python main.py run [--dry-run] [--offline-sim] [--no-extra] [--no-refresh] [--max-extra N] [--all-accounts] [--force] [--debug]` | 执行每日基础与额外评定任务（`--offline-sim` 可零网络零 Cookie 离线演练） |
+| `python main.py state-recover [--from-backup | --reset]` | 诊断或显式恢复损坏的 `data/state.json` |
+| `python main.py accounts list|use|remove [TARGET]` | 管理多个已保存账号 Cookie |
+| `python main.py stats [--week 2026-W52] [--account ID] [--markdown] [--export-csv path]` | 查看本地周报或导出 Excel 兼容 CSV |
+| `python main.py inspect [--target daily|extra|home] [--raw]` | 打印接口 JSON 结构（默认自动脱敏敏感信息） |
+| `python main.py autostart status|enable|disable [--mode gui|silent] [--delay 25] [--all-accounts] [--no-auto-close]` | 管理 Windows 开机自启动（无需管理员权限） |
+| `python main.py schedule status|enable|disable [--time 09:30] [--jitter 300] [--all-accounts] [--no-catch-up]` | 管理 Windows 本地每日定时任务（无需管理员权限） |
+| `python main.py gui [--config PATH] [--debug] [--auto-run] [--auto-close] [--all-accounts] [--startup-delay N]` | 启动桌面图形化窗口界面 |
 
 ## 风控分析与防剥夺资格保护机制
 

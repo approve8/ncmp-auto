@@ -5,6 +5,11 @@ on:
     # 每周一 UTC 02:00（北京时间 10:00）检查并尝试续期登录态
     - cron: "0 2 * * 1"
   workflow_dispatch:
+    inputs:
+      upload_debug_artifacts:
+        description: "仅在排查问题时手动开启：上传脱敏状态摘要（绝不上传原始日志或 Cookie）"
+        type: boolean
+        default: false
 
 jobs:
   refresh-cookie:
@@ -31,11 +36,15 @@ jobs:
           NCM_COOKIE: ${{ secrets.NCM_COOKIE }}
         run: python main.py refresh
 
-      - name: Upload logs
+      - name: Publish redacted summary
         if: always()
+        run: echo "refresh completed at $(date -u +%Y-%m-%dT%H:%M:%SZ)" > refresh_summary.txt
+
+      - name: Upload redacted summary artifact (opt-in only)
+        if: always() && inputs.upload_debug_artifacts == true
         uses: actions/upload-artifact@v4
         with:
-          name: ncmp-refresh-logs-${{ github.run_id }}
-          path: logs/
-          retention-days: 14
+          name: ncmp-refresh-summary-${{ github.run_id }}
+          path: refresh_summary.txt
+          retention-days: 7
           if-no-files-found: ignore

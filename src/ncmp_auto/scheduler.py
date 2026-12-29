@@ -19,6 +19,7 @@ from .storage import now_cst
 TASK_NAME = "NcmpAutoScore"
 AUTOSTART_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_VALUE_NAME = "NcmpAutoScore"
+_ALL_ACCOUNTS_FLAG = "--all-accounts"
 _TASK_NS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 _JITTER_RE = re.compile(r"--jitter\s+(\d+)")
 _STARTUP_DELAY_RE = re.compile(r"--startup-delay\s+(\d+)")
@@ -40,6 +41,7 @@ class ScheduleStatus:
     status_text: str = "未开启"
     jitter_sec: int = 300
     catch_up_missed: bool = True
+    all_accounts: bool = False
     command: str = ""
     arguments: str = ""
 
@@ -50,6 +52,7 @@ class AutostartStatus:
     mode: str = ""  # "gui" | "silent" | ""
     delay_sec: int = 25
     auto_close: bool = True
+    all_accounts: bool = False
     command: str = ""
 
 
@@ -87,6 +90,7 @@ def build_task_xml(
     jitter_sec: int = 300,
     config_path: Path | None = None,
     catch_up_missed: bool = True,
+    all_accounts: bool = False,
 ) -> str:
     """Build Windows Task Scheduler 1.2 XML for a least-privilege daily silent run."""
     hour, minute = validate_daily_time(daily_time)
@@ -96,6 +100,8 @@ def build_task_xml(
     main_script = (project_dir / "main.py").resolve()
     safe_jitter = max(0, int(jitter_sec))
     arg_parts = [f'"{main_script}"', "run", "--jitter", str(safe_jitter)]
+    if all_accounts:
+        arg_parts.append(_ALL_ACCOUNTS_FLAG)
     if config_path is not None:
         arg_parts.extend(["--config", f'"{config_path.resolve()}"'])
     arguments = " ".join(arg_parts)
@@ -248,6 +254,7 @@ def query_daily_task(task_name: str = TASK_NAME) -> ScheduleStatus:
 
         status.command = _xml_find_text(root, "./t:Actions/t:Exec/t:Command")
         status.arguments = _xml_find_text(root, "./t:Actions/t:Exec/t:Arguments")
+        status.all_accounts = _ALL_ACCOUNTS_FLAG in status.arguments.lower()
         jitter_match = _JITTER_RE.search(status.arguments)
         if jitter_match:
             status.jitter_sec = int(jitter_match.group(1))
@@ -274,6 +281,7 @@ def install_daily_task(
     *,
     jitter_sec: int = 300,
     catch_up_missed: bool = True,
+    all_accounts: bool = False,
     project_dir: Path | None = None,
     config_path: Path | None = None,
     task_name: str = TASK_NAME,
@@ -289,6 +297,7 @@ def install_daily_task(
         jitter_sec=jitter_sec,
         config_path=config_path,
         catch_up_missed=catch_up_missed,
+        all_accounts=all_accounts,
     )
 
     tmp_path = ""
@@ -327,6 +336,7 @@ def build_autostart_command(
     *,
     delay_sec: int = 25,
     auto_close: bool = True,
+    all_accounts: bool = False,
     project_dir: Path | None = None,
     pythonw_path: Path | None = None,
     config_path: Path | None = None,
@@ -347,6 +357,8 @@ def build_autostart_command(
         script = (proj / "main.py").resolve()
         parts = [f'"{pyw}"', f'"{script}"', "run", "--jitter", str(safe_delay)]
 
+    if all_accounts:
+        parts.append(_ALL_ACCOUNTS_FLAG)
     if config_path is not None:
         parts.extend(["--config", f'"{config_path.resolve()}"'])
     return " ".join(parts)
@@ -359,6 +371,7 @@ def parse_autostart_command(command: str) -> AutostartStatus:
         return AutostartStatus(enabled=False)
 
     lower = raw.lower()
+    all_acc = _ALL_ACCOUNTS_FLAG in lower
     if "gui.pyw" in lower:
         delay_match = _STARTUP_DELAY_RE.search(raw)
         delay_sec = int(delay_match.group(1)) if delay_match else 0
@@ -368,6 +381,7 @@ def parse_autostart_command(command: str) -> AutostartStatus:
             mode="gui",
             delay_sec=delay_sec,
             auto_close=auto_close,
+            all_accounts=all_acc,
             command=raw,
         )
     if "main.py" in lower:
@@ -378,9 +392,10 @@ def parse_autostart_command(command: str) -> AutostartStatus:
             mode="silent",
             delay_sec=delay_sec,
             auto_close=True,
+            all_accounts=all_acc,
             command=raw,
         )
-    return AutostartStatus(enabled=True, mode="gui", delay_sec=0, auto_close=False, command=raw)
+    return AutostartStatus(enabled=True, mode="gui", delay_sec=0, auto_close=False, all_accounts=all_acc, command=raw)
 
 
 def _open_run_key(access: int):
@@ -417,6 +432,7 @@ def enable_autostart(
     *,
     delay_sec: int = 25,
     auto_close: bool = True,
+    all_accounts: bool = False,
     project_dir: Path | None = None,
     config_path: Path | None = None,
     value_name: str = AUTOSTART_VALUE_NAME,
@@ -426,6 +442,7 @@ def enable_autostart(
         mode=mode,
         delay_sec=delay_sec,
         auto_close=auto_close,
+        all_accounts=all_accounts,
         project_dir=project_dir,
         config_path=config_path,
     )
