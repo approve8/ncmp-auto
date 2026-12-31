@@ -24,25 +24,34 @@ from .models import (
 )
 
 _T = TypeVar("_T")
+_UNSET = object()
 
 
-def _validate_state_schema(data: Any, path: Path, *, backup_available: bool = False) -> dict[str, Any]:
+def _validate_state_schema(
+    data: Any,
+    path: Path,
+    *,
+    backup_available: bool | Callable[[], bool] = False,
+) -> dict[str, Any]:
+    def _backup_ok() -> bool:
+        return bool(backup_available()) if callable(backup_available) else bool(backup_available)
+
     if not isinstance(data, dict):
         raise StateSchemaError(
             f"状态文件根节点必须为 JSON 对象（实际为 {type(data).__name__}）: {path}",
-            backup_available=backup_available,
+            backup_available=_backup_ok(),
         )
     accounts = data.get("accounts")
     if not isinstance(accounts, dict):
         raise StateSchemaError(
             f"状态文件缺少有效的 accounts 对象字段: {path}",
-            backup_available=backup_available,
+            backup_available=_backup_ok(),
         )
     for key in ("calendar_plan", "skipped_days", "account_calendar_plans", "account_skipped_days", "period_anchor"):
         if key in data and data[key] is not None and not isinstance(data[key], dict):
             raise StateSchemaError(
                 f"状态文件字段 `{key}` 结构异常（应为对象）: {path}",
-                backup_available=backup_available,
+                backup_available=_backup_ok(),
             )
     return data
 
@@ -60,23 +69,26 @@ class StateStore:
         self.mutation_seq: int = 0
 
     def _load_json_file_strict(self, path: Path) -> dict[str, Any]:
-        backup_ok = self.has_valid_backup() if path != self.backup_state_path else False
+        is_backup = path == self.backup_state_path
+        backup_fn: bool | Callable[[], bool] = False if is_backup else self.has_valid_backup
         try:
             with path.open("r", encoding="utf-8") as fh:
                 data = json.load(fh)
         except FileNotFoundError:
             raise
         except PermissionError as exc:
+            backup_ok = False if is_backup else self.has_valid_backup()
             raise StatePermissionError(
                 f"无权限读取状态文件: {path}（{exc}）",
                 backup_available=backup_ok,
             ) from exc
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            backup_ok = False if is_backup else self.has_valid_backup()
             raise StateCorruptedError(
                 f"状态文件 JSON 已损坏，无法解析: {path}（{exc}）",
                 backup_available=backup_ok,
             ) from exc
-        return _validate_state_schema(data, path, backup_available=backup_ok)
+        return _validate_state_schema(data, path, backup_available=backup_fn)
 
     def has_valid_backup(self) -> bool:
         if not self.backup_state_path.is_file():
@@ -89,7 +101,15 @@ class StateStore:
         except Exception:
             return False
 
-    def _write_backup_if_current_valid_unlocked(self) -> None:
+    def _write_backup_if_current_valid_unlocked(self, pre_validated_current: Any = _UNSET) -> None:
+        if pre_validated_current is not _UNSET:
+            if pre_validated_current is None:
+                return
+            atomic_write_text(
+                self.backup_state_path,
+                json.dumps(pre_validated_current, ensure_ascii=False, indent=2),
+            )
+            return
         if not self.state_path.is_file():
             return
         try:
@@ -122,9 +142,9 @@ class StateStore:
     def load_state(self) -> dict[str, Any]:
         return copy.deepcopy(self.read_state())
 
-    def _save_state_unlocked(self, state: dict[str, Any]) -> None:
-        _validate_state_schema(state, self.state_path, backup_available=self.has_valid_backup())
-        self._write_backup_if_current_valid_unlocked()
+    def _save_state_unlocked(self, state: dict[str, Any], *, pre_validated_current: Any = _UNSET) -> None:
+        _validate_state_schema(state, self.state_path, backup_available=self.has_valid_backup)
+        self._write_backup_if_current_valid_unlocked(pre_validated_current)
         try:
             atomic_write_text(self.state_path, json.dumps(state, ensure_ascii=False, indent=2))
         except PermissionError as exc:
@@ -137,7 +157,7 @@ class StateStore:
         self.mutation_seq += 1
 
     def save_state(self, state: dict[str, Any]) -> None:
-        _validate_state_schema(state, self.state_path, backup_available=self.has_valid_backup())
+        _validate_state_schema(state, self.state_path, backup_available=self.has_valid_backup)
         try:
             with file_lock(self.state_lock_path):
                 self._save_state_unlocked(state)
@@ -147,9 +167,11 @@ class StateStore:
     def mutate_state(self, mutator: Callable[[dict[str, Any]], _T]) -> _T:
         try:
             with file_lock(self.state_lock_path):
-                state = copy.deepcopy(self.read_state(force_reload=True))
+                had_file = self.state_path.is_file()
+                current = self.read_state(force_reload=True)
+                state = copy.deepcopy(current)
                 result = mutator(state)
-                self._save_state_unlocked(state)
+                self._save_state_unlocked(state, pre_validated_current=current if had_file else None)
                 return result
         except FileLockTimeoutError as exc:
             raise StateLockError(str(exc), backup_available=self.has_valid_backup()) from exc
@@ -208,6 +230,7 @@ class StateStore:
         last_period_index: int | None = None,
         last_week_in_period: int | None = None,
         score_week_id: str | None = None,
+        sample_date_cst: str | None = None,
         increment_date: str | None = None,
         increment_kind: str | None = None,
     ) -> None:
@@ -260,10 +283,46 @@ class StateStore:
                 snap["updated_at_cst"] = now_cst().strftime("%Y-%m-%d %H:%M:%S")
                 snapshots[snap_week] = snap
 
+            if last_period_score is not None:
+                s_date = (sample_date_cst or "").strip() or now_cst().strftime("%Y-%m-%d")
+                p_idx_val = (
+                    int(last_period_index)
+                    if last_period_index is not None
+                    else (
+                        account.get("last_period_index")
+                        if type(account.get("last_period_index")) is int
+                        else None
+                    )
+                )
+                raw_samples = account.get("period_score_samples")
+                samples: list[dict[str, Any]] = (
+                    [dict(s) for s in raw_samples if isinstance(s, dict) and s.get("date")]
+                    if isinstance(raw_samples, list)
+                    else []
+                )
+                # Deduplicate by (period_index, date) and keep latest synced score
+                samples = [
+                    s
+                    for s in samples
+                    if not (s.get("date") == s_date and s.get("period_index") == p_idx_val)
+                ]
+                samples.append(
+                    {
+                        "date": s_date,
+                        "period_index": p_idx_val,
+                        "score": float(last_period_score),
+                    }
+                )
+                samples.sort(key=lambda s: str(s.get("date") or ""))
+                account["period_score_samples"] = samples[-40:]
+
             if increment_date and increment_kind in {"base", "extra"}:
                 daily = account.setdefault("daily_counts", {})
                 bucket = daily.setdefault(increment_date, {"base": 0, "extra": 0})
                 bucket[increment_kind] = int(bucket.get(increment_kind, 0)) + 1
+                if len(daily) > 200:
+                    for old_key in sorted(daily.keys())[:-180]:
+                        daily.pop(old_key, None)
 
         self.mutate_state(_apply)
 
@@ -279,6 +338,38 @@ class StateStore:
         raw_period = acc.get("last_period_index")
         period = raw_period if type(raw_period) is int and raw_period >= 1 else None
         return score, period
+
+    def get_period_score_samples(
+        self,
+        user_id: str | None,
+        *,
+        period_index: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return chronological official period score samples for one account (empty if absent)."""
+        clean_uid = (user_id or "").strip()
+        if not clean_uid:
+            return []
+        acc = self.read_state().get("accounts", {}).get(clean_uid)
+        if not isinstance(acc, dict):
+            return []
+        raw_samples = acc.get("period_score_samples")
+        if not isinstance(raw_samples, list):
+            return []
+        result: list[dict[str, Any]] = []
+        for item in raw_samples:
+            if not isinstance(item, dict):
+                continue
+            d_str = str(item.get("date") or "").strip()
+            raw_sc = item.get("score")
+            if not d_str or not is_valid_number(raw_sc):
+                continue
+            raw_p = item.get("period_index")
+            p_val = raw_p if type(raw_p) is int and raw_p >= 1 else None
+            if period_index is not None and p_val != period_index:
+                continue
+            result.append({"date": d_str, "period_index": p_val, "score": float(raw_sc)})
+        result.sort(key=lambda s: s["date"])
+        return result
 
     def get_account_weekly_score_for_week(self, user_id: str | None, week_id: str) -> float | None:
         clean_uid = (user_id or "").strip()

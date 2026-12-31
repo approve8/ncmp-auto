@@ -769,6 +769,45 @@ class TestStorage(unittest.TestCase):
             )
             self.assertEqual(store.get_completed_dates("1002"), {"2026-12-24", "2026-12-29"})
 
+    def test_state_store_skips_redundant_backup_checks_and_prunes_daily_counts(self) -> None:
+        import json
+        from datetime import date, timedelta
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ProgressStore(tmp)
+            # Seed initial state.json and rolling backup
+            store.update_account_state("1001", "Alpha", increment_date="2026-01-01", increment_kind="base")
+            store.update_account_state("1001", "Alpha", increment_date="2026-01-02", increment_kind="base")
+            self.assertTrue(store.has_valid_backup())
+
+            with mock.patch.object(
+                store.state_store,
+                "has_valid_backup",
+                wraps=store.state_store.has_valid_backup,
+            ) as spy:
+                store.update_account_state("1001", "Alpha", increment_date="2026-01-03", increment_kind="extra")
+                self.assertEqual(spy.call_count, 0)
+
+            bak = json.loads(store.backup_state_path.read_text(encoding="utf-8"))
+            self.assertIn("2026-01-02", bak["accounts"]["1001"]["daily_counts"])
+            self.assertNotIn("2026-01-03", bak["accounts"]["1001"]["daily_counts"])
+
+            # Seed >200 daily_counts entries and trigger pruning on next update
+            start = date(2026, 1, 1)
+            old_dates = [(start + timedelta(days=i)).isoformat() for i in range(205)]
+            store.mutate_state(
+                lambda st: st["accounts"]["1001"].update(
+                    {"daily_counts": {d: {"base": 1, "extra": 0} for d in old_dates}}
+                )
+            )
+            newest = (start + timedelta(days=205)).isoformat()
+            store.update_account_state("1001", "Alpha", increment_date=newest, increment_kind="base")
+            daily = store.load_state()["accounts"]["1001"]["daily_counts"]
+            self.assertEqual(len(daily), 180)
+            self.assertNotIn(old_dates[0], daily)
+            self.assertIn(newest, daily)
+
 
 if __name__ == "__main__":
     unittest.main()

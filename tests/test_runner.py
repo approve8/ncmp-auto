@@ -968,6 +968,148 @@ class TestTaskRunner(unittest.TestCase):
             self.assertIsNone(blocked)
             self.assertEqual(store.get_day_plan(today), "auto_rate")
 
+    def test_run_all_accounts_skips_paused_and_applies_account_target(self) -> None:
+        from ncmp_auto.config import CookieAccount
+        from ncmp_auto.runner import EXIT_OK, OUTCOME_SKIPPED, run_all_accounts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            store = ProgressStore(tmp)
+            cfg = AppConfig()
+            cfg.strategy.target_period_score = 340.0
+            cfg.accounts = [
+                CookieAccount(id="a1", name="Active", music_u="u1", user_id="1001", enabled=True, target_period_score=500.0),
+                CookieAccount(id="a2", name="Paused", music_u="u2", user_id="1002", enabled=False),
+            ]
+            seen: list[tuple[str, float]] = []
+
+            def _fake_factory(acc_cfg: AppConfig, acc: CookieAccount):
+                from ncmp_auto.api import OfflineMockPartnerClient
+
+                seen.append((acc.id, acc_cfg.strategy.target_period_score))
+                return OfflineMockPartnerClient()
+
+            batch = run_all_accounts(
+                cfg,
+                store,
+                dry_run=True,
+                client_factory=_fake_factory,
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(seen, [("a1", 500.0)])
+            self.assertEqual(batch.skipped_accounts, 1)
+
+            # When all accounts are paused, return clean OUTCOME_SKIPPED without hitting network
+            cfg.accounts[0].enabled = False
+            all_paused = run_all_accounts(
+                cfg,
+                store,
+                dry_run=True,
+                client_factory=_fake_factory,
+                sleep_fn=lambda _s: None,
+            )
+            self.assertEqual(all_paused.outcome, OUTCOME_SKIPPED)
+            self.assertEqual(all_paused.exit_code, EXIT_OK)
+            self.assertEqual(len(seen), 1)
+
+    def test_client_thread_local_sessions_and_close(self) -> None:
+        import threading
+        from unittest import mock
+        from ncmp_auto.api import NeteasePartnerClient, fetch_status_snapshot
+        from ncmp_auto.config import ApiConfig
+
+        seen_sessions: list[tuple[int, int]] = []
+        seen_lock = threading.Lock()
+        closed_count = 0
+        barrier = threading.Barrier(2, timeout=2.0)
+
+        class _FakeResponse:
+            status_code = 200
+            headers: dict[str, str] = {}
+
+            def __init__(self, payload: dict[str, object]) -> None:
+                self._payload = payload
+
+            def json(self) -> dict[str, object]:
+                return self._payload
+
+        class _FakeSession:
+            def __init__(self) -> None:
+                self.headers: dict[str, str] = {}
+                self.cookies = mock.Mock()
+                self._cookie_store: dict[str, str] = {}
+                self.cookies.set.side_effect = lambda k, v, domain=None: self._cookie_store.__setitem__(k, v)
+                self.cookies.get.side_effect = lambda k, default="": self._cookie_store.get(k, default)
+                self.closed = False
+
+            def mount(self, _prefix: str, _adapter: object) -> None:
+                pass
+
+            def post(self, url: str, data=None, headers=None, timeout=None):
+                with seen_lock:
+                    seen_sessions.append((threading.get_ident(), id(self)))
+                try:
+                    barrier.wait()
+                except threading.BrokenBarrierError:
+                    pass
+                if "account" in url:
+                    return _FakeResponse({"code": 200, "profile": {"userId": 1001, "nickname": "Demo"}})
+                return _FakeResponse({"code": 200, "data": {}})
+
+            def get(self, url: str, headers=None, timeout=None):
+                with seen_lock:
+                    seen_sessions.append((threading.get_ident(), id(self)))
+                return _FakeResponse({"code": 200, "data": []})
+
+            def close(self) -> None:
+                nonlocal closed_count
+                self.closed = True
+                closed_count += 1
+
+        with mock.patch("ncmp_auto.api.requests.Session", side_effect=_FakeSession):
+            client = NeteasePartnerClient(ApiConfig(), music_u="u1", csrf="c1")
+            snap = fetch_status_snapshot(client)
+            self.assertEqual(snap.account.user_id, "1001")
+            worker_sessions = {sid for _tid, sid in seen_sessions}
+            self.assertGreaterEqual(len(worker_sessions), 2)
+            client.set_cookies("u2", "c2")
+            for sess in client._owned_sessions:
+                self.assertEqual(sess._cookie_store.get("MUSIC_U"), "u2")
+                self.assertEqual(sess._cookie_store.get("__csrf"), "c2")
+            total_owned = len(client._owned_sessions)
+            client.close()
+            self.assertEqual(closed_count, total_owned)
+            self.assertEqual(client._owned_sessions, [])
+
+        # Explicit injected session keeps backward compatibility and is not closed by client.close()
+        injected = _FakeSession()
+        ext_client = NeteasePartnerClient(ApiConfig(), music_u="u3", csrf="c3", session=injected)  # type: ignore[arg-type]
+        self.assertIs(ext_client._get_session(), injected)
+        ext_client.close()
+        self.assertFalse(injected.closed)
+
+    def test_inspect_task_lock_active_and_stale_cleanup(self) -> None:
+        import json
+        from ncmp_auto.locks import TaskRunLock, inspect_task_lock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            self.assertIsNone(inspect_task_lock(base))
+
+            lock = TaskRunLock(base, entry="unit-test", account_label="Demo")
+            with lock:
+                info = inspect_task_lock(base)
+                self.assertIsNotNone(info)
+                assert info is not None
+                self.assertEqual(info.get("entry"), "unit-test")
+
+            self.assertIsNone(inspect_task_lock(base))
+
+            # Simulate stale crash metadata left after OS lock was released
+            stale_info = base / "ncmp_run.lock.info"
+            stale_info.write_text(json.dumps({"pid": 999999, "entry": "crashed"}), encoding="utf-8")
+            self.assertIsNone(inspect_task_lock(base))
+            self.assertFalse(stale_info.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

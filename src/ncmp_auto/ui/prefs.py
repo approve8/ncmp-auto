@@ -25,6 +25,7 @@ class UiPreferences:
     window_y: int | None = None
     last_page: str = "dashboard"
     history_page_size: int = 100
+    skip_onboarding: bool = False
 
 
 def prefs_path_for(data_dir: str | Path) -> Path:
@@ -99,6 +100,7 @@ def load_ui_prefs(data_dir: str | Path) -> UiPreferences:
         window_y=y,
         last_page=last_page,
         history_page_size=page_size,
+        skip_onboarding=bool(raw.get("skip_onboarding", False)),
     )
 
 

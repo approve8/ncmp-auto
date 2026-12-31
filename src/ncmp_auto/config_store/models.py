@@ -24,6 +24,23 @@ class CookieAccount:
     user_id: str = ""
     nickname: str = ""
     updated_at: str = ""
+    enabled: bool = True
+    target_period_score: float | None = None
+
+
+@dataclass
+class NotifyConfig:
+    enabled: bool = False
+    channel_type: str = "generic"  # generic | feishu | dingtalk | wecom | pushplus | serverchan | windows
+    webhook_url: str = ""
+    secret: str = ""
+    on_auth_expired: bool = True
+    on_risk_control: bool = True
+    on_needs_verify: bool = True
+    on_partial_or_fail: bool = True
+    on_success_summary: bool = False
+    cooldown_minutes: float = 30.0
+    timeout_sec: int = 10
 
 
 @dataclass
@@ -123,12 +140,28 @@ class AppConfig:
     api: ApiConfig = field(default_factory=ApiConfig)
     storage: StorageConfig = field(default_factory=StorageConfig)
     logging: LoggingConfig = field(default_factory=LoggingConfig)
+    notify: NotifyConfig = field(default_factory=NotifyConfig)
     accounts: list[CookieAccount] = field(default_factory=list)
     active_account_id: str = ""
     config_path: Path = DEFAULT_CONFIG_PATH
     loaded_from_file: bool = False
     env_auth_overrides: dict[str, str] = field(default_factory=dict)
     file_auth_snapshot: dict[str, str] = field(default_factory=dict)
+    env_notify_overrides: dict[str, str] = field(default_factory=dict)
+    file_notify_snapshot: dict[str, str] = field(default_factory=dict)
+
+
+def resolve_effective_target_score(
+    cfg: AppConfig,
+    account: CookieAccount | None = None,
+) -> float:
+    """Return the account-specific target score when set, else the global strategy target."""
+    acc = account if account is not None else get_active_account(cfg)
+    if acc is not None and acc.target_period_score is not None:
+        val = float(acc.target_period_score)
+        if val > 0:
+            return val
+    return max(1.0, float(cfg.strategy.target_period_score))
 
 
 def parse_raw_cookie(raw_cookie: str) -> tuple[str, str]:

@@ -198,7 +198,7 @@ class SchedulePage(ttk.Frame):
             return False
         cur_dir = os.path.normcase(str(default_project_dir().resolve()))
         lower_raw = raw.lower()
-        if "main.py" in lower_raw or "gui.pyw" in lower_raw:
+        if any(tok in lower_raw for tok in ("main.py", "gui.pyw", "ncmp-auto.exe")):
             return cur_dir not in os.path.normcase(raw)
         return False
 
@@ -241,7 +241,7 @@ class SchedulePage(ttk.Frame):
         )
         if st.all_accounts:
             state_desc += " · 全部账号"
-        if self._is_stale_project_path(st.arguments):
+        if self._is_stale_project_path(f"{st.command} {st.arguments}"):
             state_desc += "  ⚠️ 目录已变更，请点击下方按钮更新路径"
         app.var_sched_state.set(state_desc)
         app.var_sched_next.set(st.next_run or "暂无数据")

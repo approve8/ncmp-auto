@@ -10,10 +10,22 @@ from tkinter import messagebox, ttk
 from tkinter.scrolledtext import ScrolledText
 from typing import TYPE_CHECKING
 
-from ...config import apply_validated_updates, get_active_account, resolve_account_scope, save_app_config
+from ...config import (
+    apply_validated_updates,
+    get_active_account,
+    resolve_account_scope,
+    resolve_effective_target_score,
+    save_app_config,
+)
 from ...storage import EvaluationRecord, format_interval_label, now_cst
 from ...strategy import RatingStrategy
-from ...target_planner import TargetPlanResult, plan_period_for_target
+from ...target_planner import (
+    ObservedDailyRate,
+    TargetPlanResult,
+    estimate_observed_daily_pts,
+    evaluate_target_progress,
+    plan_period_for_target,
+)
 from ..lifecycle import rounded_rect_points, safe_copy
 from ..theme import FONT_FAMILY, MONO_FAMILY, ThemePalette
 from ..widgets import CardFrame, HoverTooltip, StatusBadge
@@ -130,6 +142,19 @@ class CalendarPage(ttk.Frame):
         self._cards.append(sum_card)
         app.cal_summary_var = tk.StringVar(value="暂无数据")
         ttk.Label(sum_card.inner, textvariable=app.cal_summary_var, style="CardSub.TLabel", wraplength=900).pack(anchor="w")
+
+        # Dynamic replanning warning row (hidden when on track)
+        self._replan_row = ttk.Frame(sum_card.inner, style="Card.TFrame")
+        self._replan_msg_var = tk.StringVar(value="")
+        ttk.Label(self._replan_row, textvariable=self._replan_msg_var, style="CardSub.TLabel", foreground=p.warning_fg).pack(
+            side="left", padx=(0, 10)
+        )
+        ttk.Button(
+            self._replan_row,
+            text="一键动态重排剩余日期",
+            style="Accent.TButton",
+            command=self.replan_remaining_action,
+        ).pack(side="left")
 
         # Main split: Left 28-day canvas, Right detail panel
         split = ttk.Frame(self, style="App.TFrame")
@@ -406,6 +431,36 @@ class CalendarPage(ttk.Frame):
         s = self.app.cfg.strategy
         return 8 + (min(15, max(0, s.extra_daily_limit)) if s.enable_extra else 0)
 
+    def _active_target_score(self) -> float:
+        _plan_scope, _legacy, _uid, _strict, is_global = self.current_scope()
+        if is_global:
+            return max(1.0, float(self.app.cfg.strategy.target_period_score))
+        return resolve_effective_target_score(self.app.cfg)
+
+    def observed_daily_pts(self) -> ObservedDailyRate:
+        """Compute empirical daily score rate for the displayed period from synced samples."""
+        app = self.app
+        window = app.store.get_period_window(offset=app._calendar_period_offset)
+        _plan_scope, _legacy, rec_uid, strict_empty, is_global = self.current_scope()
+        if is_global or strict_empty or not rec_uid:
+            return ObservedDailyRate(None, 0, 0.0, 0, "样本不足，沿用公式估算")
+        period_dates = {d for wk in window.weeks for d in wk}
+        samples = app.store.get_period_score_samples(rec_uid, period_index=window.period_index)
+        completed = app.store.get_completed_dates(user_id=rec_uid)
+        return estimate_observed_daily_pts(
+            samples,
+            completed_dates=completed,
+            period_dates=period_dates,
+            period_index=window.period_index,
+        )
+
+    def replan_remaining_action(self) -> TargetPlanResult | None:
+        """One-click dynamic replanning using observed rate (when available) else formula estimate."""
+        target = self._active_target_score()
+        obs = self.observed_daily_pts()
+        daily = obs.rate if obs.rate is not None else float(self.default_daily_pts())
+        return self.apply_target_plan(target, daily, 1)
+
     def build_target_plan(
         self,
         target_score: float,
@@ -464,6 +519,17 @@ class CalendarPage(ttk.Frame):
 
     def _persist_target_score(self, target_score: float) -> None:
         app = self.app
+        _plan_scope, _legacy, _uid, _strict, is_global = self.current_scope()
+        active_acc = None if is_global else get_active_account(app.cfg)
+        if active_acc is not None and len(app.cfg.accounts) > 1:
+            active_acc.target_period_score = float(target_score)
+            save_app_config(app.cfg)
+            formatted = f"{target_score:g}"
+            if hasattr(app, "cal_target_score_var"):
+                app.cal_target_score_var.set(formatted)
+            app.accounts_page.refresh_table()
+            app._refresh_dashboard_cards()
+            return
         updated = apply_validated_updates(
             app.cfg,
             strategy_updates={"target_period_score": float(target_score)},
@@ -480,6 +546,8 @@ class CalendarPage(ttk.Frame):
                 app.var_target_period_score.set(formatted)
             finally:
                 app._loading_form = prev_loading
+        app.accounts_page.refresh_table()
+        app._refresh_dashboard_cards()
 
     def save_target_score_action(self) -> bool:
         app = self.app
@@ -551,7 +619,7 @@ class CalendarPage(ttk.Frame):
         return result
 
     def open_target_plan_dialog(self) -> None:
-        initial_target = float(self.app.cfg.strategy.target_period_score)
+        initial_target = self._active_target_score()
         if hasattr(self.app, "cal_target_score_var"):
             raw = self.app.cal_target_score_var.get().strip()
             try:
@@ -831,15 +899,39 @@ class CalendarPage(ttk.Frame):
         else:
             est_period_pts = (done_days + plan_rate_days) * est_daily_pts
             pts_prefix = f"预计本期积分 ~{est_period_pts} 分"
-        target_pts = float(app.cfg.strategy.target_period_score)
+        target_pts = self._active_target_score()
+        if hasattr(app, "cal_target_score_var"):
+            app.cal_target_score_var.set(f"{target_pts:g}")
+        obs_rate = self.observed_daily_pts()
+        calc_daily = obs_rate.rate if obs_rate.rate is not None else float(est_daily_pts)
+        cur_pts = float(official_p_score) if (official_p_score is not None and (official_p_idx is None or official_p_idx == window.period_index)) else float(done_days * calc_daily)
+        cur_src = "官方本期积分" if (official_p_score is not None and (official_p_idx is None or official_p_idx == window.period_index)) else f"按已完成 {done_days} 天估算"
+        prog = evaluate_target_progress(
+            window.weeks,
+            today_str=today_str,
+            target_score=target_pts,
+            current_score=cur_pts,
+            score_source=cur_src,
+            daily_pts=calc_daily,
+            completed_dates=completed_dates,
+            effective_plan=eff_cal_plan,
+        )
         safe_tag = "预计达标 ✓" if est_period_pts >= target_pts else f"低于目标 {target_pts:g} 分 ⚠️"
         err_part = f" | 异常 {err_days} 天" if err_days else ""
         uid_hint = "（当前账号尚未校验 UID，暂不显示历史记录） | " if strict_empty else ""
+        rate_hint = f" · 实测 {obs_rate.rate:g}分/天" if obs_rate.rate is not None else ""
         app.cal_summary_var.set(
             f"{uid_hint}已评 {done_days} 天（{done_songs} 首 · 三维度 {multi_dim_songs} 首）{err_part} | "
             f"待评计划 {plan_rate_days} 天 / 计划休息 {plan_skip_days} 天 | "
-            f"{pts_prefix}（目标 {target_pts:g} 分 / 保级线 ~320 分 · {safe_tag}）"
+            f"{pts_prefix}{rate_hint}（目标 {target_pts:g} 分 / 保级线 ~320 分 · {safe_tag}）"
         )
+        if prog.needs_replan:
+            self._replan_msg_var.set(
+                f"⚠ 当前计划预计期末 {prog.projected_score:g} 分，低于目标 {target_pts:g} 分（剩余 {prog.remaining_days} 天可评，目前仅排 {prog.planned_rate_days} 天）。"
+            )
+            self._replan_row.pack(anchor="w", pady=(6, 0))
+        else:
+            self._replan_row.pack_forget()
 
         # Render right-hand detail panel for selected date
         sel_date = app._selected_calendar_date
@@ -979,6 +1071,7 @@ class TargetScoreDialog(tk.Toplevel):
             if (initial_target is not None and initial_target > 0)
             else float(page.app.cfg.strategy.target_period_score)
         )
+        self.obs_rate = page.observed_daily_pts()
         self.target_var = tk.StringVar(value=f"{target_val:g}")
         self.daily_var = tk.StringVar(value=str(page.default_daily_pts()))
         self.buffer_var = tk.StringVar(value="1")
@@ -992,9 +1085,20 @@ class TargetScoreDialog(tk.Toplevel):
             ttk.Entry(box, textvariable=var, width=12).grid(row=i, column=1, sticky="w", pady=3)
             var.trace_add("write", lambda *_a: self._update_preview())
 
+        obs_row = ttk.Frame(box, style="Card.TFrame")
+        obs_row.grid(row=4, column=0, columnspan=2, sticky="w", pady=(4, 2))
+        ttk.Label(obs_row, text=f"日均参考：{self.obs_rate.source_label}", style="CardMuted.TLabel").pack(side="left", padx=(0, 8))
+        if self.obs_rate.rate is not None:
+            ttk.Button(
+                obs_row,
+                text=f"采用实测 ({self.obs_rate.rate:g}分/天)",
+                style="Compact.TButton",
+                command=lambda r=self.obs_rate.rate: self.daily_var.set(f"{r:g}"),
+            ).pack(side="left")
+
         self.preview_var = tk.StringVar(value="")
         ttk.Label(box, textvariable=self.preview_var, style="CardSub.TLabel", wraplength=380, justify="left").grid(
-            row=4, column=0, columnspan=2, sticky="w", pady=(10, 4)
+            row=5, column=0, columnspan=2, sticky="w", pady=(8, 4)
         )
         ttk.Label(
             box,
@@ -1002,10 +1106,10 @@ class TargetScoreDialog(tk.Toplevel):
             style="CardMuted.TLabel",
             wraplength=380,
             justify="left",
-        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(0, 10))
 
         btns = ttk.Frame(box, style="Card.TFrame")
-        btns.grid(row=6, column=0, columnspan=2, sticky="e")
+        btns.grid(row=7, column=0, columnspan=2, sticky="e")
         ttk.Button(btns, text="取消", command=self.destroy).pack(side="right")
         ttk.Button(btns, text="应用到日历", style="Accent.TButton", command=self._apply).pack(side="right", padx=(0, 6))
 

@@ -67,6 +67,22 @@ def _parse_accounts(raw_accounts: Any) -> list[CookieAccount]:
         name = str(item.get("name") or nickname or (f"账号 {user_id}" if user_id else f"账号 {idx}")).strip()
         csrf = str(item.get("csrf") or "").strip()
         updated_at = str(item.get("updated_at") or "").strip()
+        raw_enabled = item.get("enabled", True)
+        if isinstance(raw_enabled, bool):
+            enabled = raw_enabled
+        elif isinstance(raw_enabled, str):
+            enabled = raw_enabled.strip().lower() not in {"0", "false", "no", "off"}
+        else:
+            enabled = bool(raw_enabled)
+        raw_target = item.get("target_period_score")
+        acc_target: float | None = None
+        if raw_target is not None and not isinstance(raw_target, bool) and str(raw_target).strip() != "":
+            try:
+                parsed_t = float(raw_target)
+                if parsed_t > 0:
+                    acc_target = parsed_t
+            except (TypeError, ValueError):
+                acc_target = None
         result.append(
             CookieAccount(
                 id=acc_id,
@@ -76,6 +92,8 @@ def _parse_accounts(raw_accounts: Any) -> list[CookieAccount]:
                 user_id=user_id,
                 nickname=nickname,
                 updated_at=updated_at,
+                enabled=enabled,
+                target_period_score=acc_target,
             )
         )
     return result
@@ -107,6 +125,8 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
             _update_dataclass(cfg.storage, raw["storage"])
         if isinstance(raw.get("logging"), dict):
             _update_dataclass(cfg.logging, raw["logging"])
+        if isinstance(raw.get("notify"), dict):
+            _update_dataclass(cfg.notify, raw["notify"])
         if isinstance(raw.get("accounts"), list):
             cfg.accounts = _parse_accounts(raw["accounts"])
         if isinstance(raw.get("active_account_id"), str):
@@ -124,6 +144,10 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         "music_u": cfg.auth.music_u,
         "csrf": cfg.auth.csrf,
         "raw_cookie": cfg.auth.raw_cookie,
+    }
+    cfg.file_notify_snapshot = {
+        "webhook_url": cfg.notify.webhook_url,
+        "secret": cfg.notify.secret,
     }
 
     if cfg.auth.raw_cookie:
@@ -193,5 +217,15 @@ def load_config(config_path: str | Path | None = None) -> AppConfig:
         cfg.strategy.multi_dim_prob = float(v)
     if (v := os.getenv("NCM_LOG_LEVEL")) is not None and v.strip() != "":
         cfg.logging.level = v.strip().upper()
+    if (v := os.getenv("NCM_NOTIFY_ENABLED")) is not None and v.strip() != "":
+        cfg.notify.enabled = _parse_bool(v)
+    if (v := os.getenv("NCM_NOTIFY_CHANNEL")) is not None and v.strip() != "":
+        cfg.notify.channel_type = v.strip().lower()
+    if (v := os.getenv("NCM_NOTIFY_WEBHOOK")) is not None and v.strip() != "":
+        cfg.notify.webhook_url = v.strip()
+        cfg.env_notify_overrides["webhook_url"] = v.strip()
+    if (v := os.getenv("NCM_NOTIFY_SECRET")) is not None and v.strip() != "":
+        cfg.notify.secret = v.strip()
+        cfg.env_notify_overrides["secret"] = v.strip()
 
     return cfg

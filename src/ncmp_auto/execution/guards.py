@@ -10,7 +10,7 @@ from ..api import (
     RiskControlError,
     WriteOutcomeUncertainError,
 )
-from ..config import AppConfig
+from ..config import AppConfig, resolve_effective_target_score
 from ..privacy import redact_sensitive_text
 from ..storage import ProgressStore, StorageError, now_cst
 from ..strategy import RatingStrategy
@@ -63,7 +63,7 @@ def evaluate_preflight_guards(
                     logger.info(summary.message)
                     return summary
                 if day_plan == "auto_skip":
-                    safety_line = float(config.strategy.target_period_score)
+                    safety_line = resolve_effective_target_score(config)
                     at_risk, cur_pts, proj_pts = store.is_qualification_at_risk(
                         today_cst,
                         active_uid,
@@ -96,7 +96,7 @@ def evaluate_preflight_guards(
                         strict_empty=strict_empty,
                     )
                     if strategy.should_skip_day(week_skips_so_far=week_skips):
-                        safety_line = float(config.strategy.target_period_score)
+                        safety_line = resolve_effective_target_score(config)
                         at_risk, cur_pts, proj_pts = store.is_qualification_at_risk(
                             today_cst,
                             active_uid,

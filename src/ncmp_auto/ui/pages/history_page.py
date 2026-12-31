@@ -40,6 +40,7 @@ class HistoryPage(ttk.Frame):
         self._page_index = 1
         self._total_pages = 1
         self._row_map: dict[str, tuple[EvaluationRecord, str]] = {}
+        self._last_query_sig: tuple[object, ...] | None = None
 
         # Filter bar card
         filter_card = CardFrame(self, p, padding=(12, 10))
@@ -264,10 +265,17 @@ class HistoryPage(ttk.Frame):
         search_q = self.app.stats_search_var.get().strip()
         return week_filter, filter_uid, start_str, end_str, mode, search_q
 
-    def refresh_from_store(self) -> None:
+    def refresh_from_store(self, *, force: bool = False) -> None:
         if getattr(self.app, "_state_blocked", False):
             return
         week_filter, filter_uid, start_str, end_str, mode, search_q = self._resolve_filters()
+        # Trigger incremental JSONL sync before reading mutation_seq
+        total_cnt = self.app.store.get_total_count()
+        mut_seq = self.app.store.mutation_seq
+        sig = (week_filter or "", filter_uid or "", start_str, end_str, mode, search_q, mut_seq, total_cnt)
+        if not force and sig == self._last_query_sig:
+            return
+        self._last_query_sig = sig
         filtered = self.app.store.query_records(
             week_id=week_filter,
             user_id=filter_uid,

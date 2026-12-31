@@ -1209,6 +1209,154 @@ class TestModernUiUpgrade(unittest.TestCase):
                 app._on_close()
                 self._cleanup_logger()
 
+    def test_v21_presets_onboarding_recovery_replan_and_accounts(self) -> None:
+        from ncmp_auto.ui.prefs import load_ui_prefs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path, data_dir, _log_dir = self._make_temp_cfg(tmp)
+            root = tk.Tk()
+            root.withdraw()
+            app = NcmpGuiApp(root, config_path=cfg_path)
+            try:
+                # 1. Strategy preset fills form and marks settings dirty (does NOT auto-save)
+                self.assertFalse(app._settings_dirty)
+                self.assertTrue(app.apply_strategy_preset_to_form("full_score"))
+                self.assertTrue(app._settings_dirty)
+                self.assertEqual(app.var_target_period_score.get(), "520")
+                self.assertFalse(app.var_random_skip_enabled.get())
+                self.assertEqual(app.cfg.strategy.target_period_score, 340.0)
+
+                # 2. Onboarding wizard skip flag persists cleanly in ui_prefs.json
+                wiz = app.open_onboarding_wizard()
+                wiz.skip_var.set(True)
+                wiz._close()
+                self.assertTrue(load_ui_prefs(data_dir).skip_onboarding)
+
+                # 3. Dashboard recovery banner toggles cleanly for auth_expired & clears on reset
+                app._show_recovery_for("auth_expired", "301 expired")
+                self.assertTrue(bool(app.dashboard_page._recovery_card.winfo_manager()))
+                app.dashboard_page.set_recovery_banner(False)
+                self.assertFalse(bool(app.dashboard_page._recovery_card.winfo_manager()))
+
+                # 4. Calendar observed rate & dynamic replan bar appear when behind target
+                from ncmp_auto.config import upsert_cookie_account
+
+                store = app.store
+                upsert_cookie_account(
+                    app.cfg,
+                    music_u="mock_u",
+                    name="Tester",
+                    user_id="1001",
+                    nickname="Tester",
+                    set_active=True,
+                )
+                window = store.get_period_window(offset=0)
+                d0 = window.weeks[0][0]
+                d1 = window.weeks[0][1]
+                store.update_account_state(
+                    "1001", "Tester", last_period_score=20.0, last_period_index=window.period_index, sample_date_cst=d0
+                )
+                store.update_account_state(
+                    "1001", "Tester", last_period_score=40.0, last_period_index=window.period_index, sample_date_cst=d1
+                )
+                store.append_record(
+                    EvaluationRecord(
+                        timestamp_cst=f"{d1} 10:00:00",
+                        date_cst=d1,
+                        week_id=get_week_id(),
+                        user_id="1001",
+                        nickname="Tester",
+                        task_id="t1",
+                        work_id="w_obs",
+                        song_name="Obs Song",
+                        task_kind="base",
+                        score=4,
+                        success=True,
+                        receipt_code=200,
+                        receipt_message="ok",
+                    )
+                )
+                obs = app.calendar_page.observed_daily_pts()
+                self.assertEqual(obs.rate, 20.0)
+
+                # Future period all marked auto_skip triggers replan warning bar
+                app._shift_calendar_period(1)
+                w_next = store.get_period_window(offset=1)
+                store.set_bulk_day_plans({d: "auto_skip" for wk in w_next.weeks for d in wk})
+                app.calendar_page.refresh_view()
+                self.assertTrue(bool(app.calendar_page._replan_row.winfo_manager()))
+
+                # 5. Accounts table includes enabled & target columns and updates status correctly
+                app.accounts_page.refresh_table()
+                first_id = app.accounts_tree.get_children()[0]
+                vals = app.accounts_tree.item(first_id, "values")
+                self.assertEqual(len(vals), 9)
+                self.assertEqual(vals[1], "启用")
+
+                # 6. HistoryPage.refresh_from_store short-circuits identical queries
+                app.history_page._last_query_sig = None
+                with mock.patch.object(app.store, "query_records", wraps=app.store.query_records) as q_spy:
+                    app.history_page.refresh_from_store()
+                    app.history_page.refresh_from_store()
+                    self.assertEqual(q_spy.call_count, 1)
+                    store.append_record(
+                        EvaluationRecord(
+                            timestamp_cst=f"{d1} 10:05:00",
+                            date_cst=d1,
+                            week_id=get_week_id(),
+                            user_id="1001",
+                            nickname="Tester",
+                            task_id="t1",
+                            work_id="w_obs2",
+                            song_name="Obs Song 2",
+                            task_kind="base",
+                            score=4,
+                            success=True,
+                            receipt_code=200,
+                            receipt_message="ok",
+                        )
+                    )
+                    app.history_page.refresh_from_store()
+                    self.assertEqual(q_spy.call_count, 2)
+
+                # 7. Dashboard surfaces and clears active risk cooldown banner
+                app._clear_recovery_banner()
+                store.set_risk_cooldown("1001", "Tester", 2.0, "unit risk cooldown")
+                app._refresh_dashboard_cards()
+                self.assertEqual(app._active_recovery_kind, "risk_cooldown")
+                self.assertTrue(bool(app.dashboard_page._recovery_card.winfo_manager()))
+                store.clear_risk_cooldown("1001")
+                app._refresh_dashboard_cards()
+                self.assertEqual(app._active_recovery_kind, "")
+                self.assertFalse(bool(app.dashboard_page._recovery_card.winfo_manager()))
+
+                # 8. Batch finish shows auth_expired recovery banner and clears on success
+                from ncmp_auto.runner import (
+                    EXIT_AUTH_EXPIRED,
+                    OUTCOME_FAILED,
+                    OUTCOME_SUCCESS,
+                    BatchRunSummary,
+                    RunSummary,
+                )
+
+                with mock.patch("ncmp_auto.gui.messagebox"):
+                    app._on_batch_run_finished(
+                        BatchRunSummary(
+                            outcome=OUTCOME_FAILED,
+                            exit_code=EXIT_AUTH_EXPIRED,
+                            message="batch auth expired",
+                            summaries=[RunSummary(exit_code=EXIT_AUTH_EXPIRED, outcome=OUTCOME_FAILED)],
+                        )
+                    )
+                    self.assertEqual(app._active_recovery_kind, "auth_expired")
+                    app._on_batch_run_finished(
+                        BatchRunSummary(outcome=OUTCOME_SUCCESS, exit_code=0, message="batch ok")
+                    )
+                    self.assertEqual(app._active_recovery_kind, "")
+            finally:
+                app._on_close()
+                self._cleanup_logger()
+
 
 class TestGuiLaunchers(unittest.TestCase):
     def test_direct_gui_py_and_pyw_help(self) -> None:

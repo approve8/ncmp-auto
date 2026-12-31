@@ -39,8 +39,8 @@ class TestScheduler(unittest.TestCase):
                 validate_daily_time(bad)
 
     def test_build_task_xml_structure(self) -> None:
-        proj = Path(r"C:\Users\Demo\Desktop\wyy")
-        pyw = Path(r"E:\miniconda3\pythonw.exe")
+        proj = Path(r"C:\Users\Demo\ncmp-auto")
+        pyw = Path(r"C:\Python312\pythonw.exe")
         xml_str = build_task_xml(
             "08:45",
             proj,
@@ -67,7 +67,7 @@ class TestScheduler(unittest.TestCase):
         xml_text = build_task_xml(
             "10:15",
             Path(r"C:\demo"),
-            Path(r"E:\miniconda3\pythonw.exe"),
+            Path(r"C:\Python312\pythonw.exe"),
             jitter_sec=180,
             catch_up_missed=False,
         )
@@ -148,8 +148,8 @@ class TestScheduler(unittest.TestCase):
 
 class TestAutostart(unittest.TestCase):
     def test_build_and_parse_autostart_commands(self) -> None:
-        proj = Path(r"C:\Users\Demo\Desktop\wyy")
-        pyw = Path(r"E:\miniconda3\pythonw.exe")
+        proj = Path(r"C:\Users\Demo\ncmp-auto")
+        pyw = Path(r"C:\Python312\pythonw.exe")
 
         gui_cmd = build_autostart_command(
             mode="gui", delay_sec=25, auto_close=True, project_dir=proj, pythonw_path=pyw
@@ -244,6 +244,74 @@ class TestAutostart(unittest.TestCase):
             all_accounts=True,
         )
         self.assertIn("--all-accounts", xml_text)
+
+    def test_frozen_schedule_autostart_and_path_normalization(self) -> None:
+        import importlib.util
+        from ncmp_auto.gui import main as gui_main
+
+        exe = Path("C:/portable/ncmp-auto.exe")
+        xml_frozen = build_task_xml(
+            "08:30",
+            project_dir=Path("C:/portable"),
+            pythonw_path=exe,
+            jitter_sec=120,
+            all_accounts=True,
+            frozen=True,
+        )
+        parseable = xml_frozen.replace('encoding="UTF-16"', 'encoding="UTF-8"')
+        root = ET.fromstring(parseable)
+        ns = {"t": _TASK_NS}
+        args_text = root.find("./t:Actions/t:Exec/t:Arguments", ns).text
+        self.assertNotIn("main.py", args_text)
+        self.assertTrue(args_text.startswith("run --jitter 120"))
+        self.assertIn("--all-accounts", args_text)
+
+        gui_cmd = build_autostart_command(
+            mode="gui",
+            delay_sec=15,
+            auto_close=True,
+            all_accounts=True,
+            project_dir=Path("C:/portable"),
+            pythonw_path=exe,
+            frozen=True,
+        )
+        self.assertNotIn("gui.pyw", gui_cmd)
+        st_gui = parse_autostart_command(gui_cmd)
+        self.assertEqual(st_gui.mode, "gui")
+        self.assertEqual(st_gui.delay_sec, 15)
+        self.assertTrue(st_gui.auto_close)
+        self.assertTrue(st_gui.all_accounts)
+
+        silent_cmd = build_autostart_command(
+            mode="silent",
+            delay_sec=90,
+            all_accounts=True,
+            project_dir=Path("C:/portable"),
+            pythonw_path=exe,
+            frozen=True,
+        )
+        self.assertNotIn("main.py", silent_cmd)
+        st_silent = parse_autostart_command(silent_cmd)
+        self.assertEqual(st_silent.mode, "silent")
+        self.assertEqual(st_silent.delay_sec, 90)
+        self.assertTrue(st_silent.auto_close)
+        self.assertTrue(st_silent.all_accounts)
+
+        # Verify main._normalize_cli_paths converts relative paths against original CWD
+        root_main = Path(__file__).resolve().parents[1] / "main.py"
+        spec = importlib.util.spec_from_file_location("ncmp_root_main_test", root_main)
+        assert spec is not None and spec.loader is not None
+        main_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(main_mod)
+        orig = Path("C:/some/external/dir")
+        normed = main_mod._normalize_cli_paths(["run", "--config", "a/b.yaml", "--export-csv=out/r.csv"], orig)
+        self.assertEqual(normed[2], str((orig / "a/b.yaml").resolve()))
+        self.assertEqual(normed[3], f"--export-csv={str((orig / 'out/r.csv').resolve())}")
+
+        # Verify gui.main dispatches CLI subcommands (for frozen executable scheduled runs)
+        with self.assertRaises(SystemExit) as ctx:
+            gui_main(["status", "--help"])
+        self.assertEqual(ctx.exception.code, 0)
 
 
 if __name__ == "__main__":

@@ -13,9 +13,34 @@ import traceback
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-_PROJECT_DIR = Path(__file__).resolve().parent
+_IS_FROZEN = bool(getattr(sys, "frozen", False))
+_PROJECT_DIR = Path(sys.executable).resolve().parent if _IS_FROZEN else Path(__file__).resolve().parent
 _SRC_DIR = _PROJECT_DIR / "src"
 _CST = timezone(timedelta(hours=8))
+
+
+def _normalize_config_arg(argv: list[str], orig_cwd: Path) -> list[str]:
+    result: list[str] = []
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--config" and i + 1 < len(argv):
+            val = argv[i + 1]
+            if val and not Path(val).is_absolute():
+                val = str((orig_cwd / val).resolve())
+            result.extend([arg, val])
+            i += 2
+            continue
+        if arg.startswith("--config="):
+            val = arg[len("--config=") :]
+            if val and not Path(val).is_absolute():
+                val = str((orig_cwd / val).resolve())
+            result.append(f"--config={val}")
+            i += 1
+            continue
+        result.append(arg)
+        i += 1
+    return result
 
 
 def _report_fatal(exc: BaseException) -> None:
@@ -48,12 +73,14 @@ def _report_fatal(exc: BaseException) -> None:
 
 
 def _main() -> int:
+    orig_cwd = Path.cwd()
+    norm_argv = _normalize_config_arg(sys.argv[1:], orig_cwd)
     os.chdir(_PROJECT_DIR)
-    if str(_SRC_DIR) not in sys.path:
+    if not _IS_FROZEN and str(_SRC_DIR) not in sys.path:
         sys.path.insert(0, str(_SRC_DIR))
     from ncmp_auto.gui import main as gui_main
 
-    return gui_main(sys.argv[1:])
+    return gui_main(norm_argv)
 
 
 if __name__ == "__main__":

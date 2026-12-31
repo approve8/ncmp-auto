@@ -11,6 +11,7 @@ from .models import (
     AuthConfig,
     CookieAccount,
     LoggingConfig,
+    NotifyConfig,
     StorageConfig,
     StrategyConfig,
     delete_cookie_account,
@@ -19,22 +20,29 @@ from .models import (
     parse_raw_cookie,
     rename_cookie_account,
     resolve_account_scope,
+    resolve_effective_target_score,
     switch_cookie_account,
     upsert_cookie_account,
 )
 from .persistence import atomic_write_text, save_app_config, save_cookies
-from .validator import apply_validated_updates, snapshot_config, validate_config
+from .presets import PRESET_BY_KEY, STRATEGY_PRESETS, StrategyPreset
+from .validator import VALID_NOTIFY_CHANNELS, apply_validated_updates, snapshot_config, validate_config
 
 __all__ = [
     "DEFAULT_CONFIG_PATH",
+    "PRESET_BY_KEY",
+    "STRATEGY_PRESETS",
+    "VALID_NOTIFY_CHANNELS",
     "AccountScope",
     "ApiConfig",
     "AppConfig",
     "AuthConfig",
     "CookieAccount",
     "LoggingConfig",
+    "NotifyConfig",
     "StorageConfig",
     "StrategyConfig",
+    "StrategyPreset",
     "apply_validated_updates",
     "atomic_write_text",
     "delete_cookie_account",
@@ -44,6 +52,7 @@ __all__ = [
     "parse_raw_cookie",
     "rename_cookie_account",
     "resolve_account_scope",
+    "resolve_effective_target_score",
     "save_app_config",
     "save_cookies",
     "snapshot_config",

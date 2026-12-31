@@ -6,7 +6,7 @@ import tkinter as tk
 from collections import deque
 from tkinter import ttk
 from tkinter.scrolledtext import ScrolledText
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable, Sequence
 
 from ..lifecycle import safe_copy
 from ..theme import FONT_FAMILY, MONO_FAMILY, ThemePalette
@@ -56,8 +56,23 @@ class DashboardPage(ttk.Frame):
             card.grid(row=0, column=idx, sticky="nsew", padx=(0 if idx == 0 else 8, 0))
             self._cards.append(card)
 
+        # Optional one-click recovery banner (hidden when healthy)
+        self._recovery_card = CardFrame(self, p, padding=(12, 8))
+        self._cards.append(self._recovery_card)
+        self._recovery_badge_var = tk.StringVar(value="注意")
+        self._recovery_badge = StatusBadge(self._recovery_card.inner, p, textvariable=self._recovery_badge_var, tone="danger")
+        self._recovery_badge.pack(side="left", padx=(0, 8))
+        self._badges.append(self._recovery_badge)
+        self._recovery_text_var = tk.StringVar(value="")
+        ttk.Label(self._recovery_card.inner, textvariable=self._recovery_text_var, style="CardSub.TLabel", wraplength=600).pack(
+            side="left", fill="x", expand=True
+        )
+        self._recovery_btns_frame = ttk.Frame(self._recovery_card.inner, style="Card.TFrame")
+        self._recovery_btns_frame.pack(side="right")
+
         # Row 2: Task Controls & Progress Card
         ctrl_card = CardFrame(self, p, padding=(14, 12))
+        self._ctrl_card = ctrl_card
         ctrl_card.pack(fill="x", pady=(0, 12))
         self._cards.append(ctrl_card)
 
@@ -311,6 +326,31 @@ class DashboardPage(ttk.Frame):
 
     def set_state_badge_tone(self, tone: str) -> None:
         self.app.dash_state_badge.set_tone(tone, self.app.palette)
+
+    def set_recovery_banner(
+        self,
+        visible: bool,
+        *,
+        badge: str = "需要处理",
+        detail: str = "",
+        tone: str = "danger",
+        actions: Sequence[tuple[str, Callable[[], None]]] = (),
+    ) -> None:
+        """Show or hide the dashboard one-click recovery strip directly above controls."""
+        for child in self._recovery_btns_frame.winfo_children():
+            child.destroy()
+        if not visible:
+            self._recovery_card.pack_forget()
+            return
+        self._recovery_badge_var.set(badge)
+        self._recovery_badge.set_tone(tone, self.app.palette)
+        self._recovery_text_var.set(detail)
+        for label, cb in actions:
+            ttk.Button(self._recovery_btns_frame, text=label, style="Compact.TButton", command=cb).pack(
+                side="left", padx=(6, 0)
+            )
+        if not self._recovery_card.winfo_manager():
+            self._recovery_card.pack(fill="x", pady=(0, 10), before=self._ctrl_card)
 
     def get_buffered_logs(self) -> list[tuple[str, str]]:
         return list(self._log_buffer)

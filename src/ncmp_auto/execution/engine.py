@@ -25,9 +25,11 @@ from ..config import (
     get_active_account,
     mask_secret,
     resolve_account_scope,
+    resolve_effective_target_score,
     save_cookies,
     snapshot_config,
 )
+from ..notifier import notify_batch_summary, notify_run_summary
 from ..locks import TaskAlreadyRunningError, TaskRunLock
 from ..privacy import redact_sensitive_text
 from ..storage import EvaluationRecord, ProgressStore, StorageError, get_week_id, now_cst
@@ -581,6 +583,7 @@ class TaskRunner:
                 last_period_index=period_idx,
                 last_week_in_period=week_in_period,
                 score_week_id=get_week_id(now_dt),
+                sample_date_cst=now_dt.strftime("%Y-%m-%d"),
             )
 
     def run(
@@ -607,7 +610,9 @@ class TaskRunner:
                     message=msg,
                 )
             try:
-                return self._run_locked(dry_run=dry_run, ignore_cooldown=ignore_cooldown, force_run=force_run)
+                summary = self._run_locked(dry_run=dry_run, ignore_cooldown=ignore_cooldown, force_run=force_run)
+                notify_run_summary(self.config, summary)
+                return summary
             finally:
                 run_lock.release()
         return self._run_locked(dry_run=dry_run, ignore_cooldown=ignore_cooldown, force_run=force_run)
@@ -764,14 +769,32 @@ def run_all_accounts(
     """Sequentially execute daily evaluation across all saved accounts using config snapshots."""
     base_cfg = snapshot_config(config)
     effective_dry_run = base_cfg.strategy.dry_run if dry_run is None else dry_run
-    accounts: list[CookieAccount] = list(base_cfg.accounts)
-    if not accounts:
+    all_accounts: list[CookieAccount] = list(base_cfg.accounts)
+    if not all_accounts:
         if base_cfg.auth.music_u:
-            accounts = [CookieAccount(id="default", name="默认账号", music_u=base_cfg.auth.music_u, csrf=base_cfg.auth.csrf)]
+            all_accounts = [CookieAccount(id="default", name="默认账号", music_u=base_cfg.auth.music_u, csrf=base_cfg.auth.csrf)]
         else:
             msg = "当前没有可执行的已保存账号，请先添加或提取 Cookie。"
             logger.error(msg)
             return BatchRunSummary(exit_code=EXIT_AUTH_EXPIRED, outcome=OUTCOME_FAILED, message=msg)
+
+    accounts: list[CookieAccount] = []
+    paused_names: list[str] = []
+    for acc in all_accounts:
+        if getattr(acc, "enabled", True):
+            accounts.append(acc)
+        else:
+            paused_names.append(acc.name)
+            logger.info("账号 [%s] 已设为暂停批量任务，本次跳过。", acc.name)
+    if not accounts:
+        msg = f"全部 {len(all_accounts)} 个账号均已暂停批量任务（{', '.join(paused_names)}），未执行任何请求。"
+        logger.info(msg)
+        return BatchRunSummary(
+            exit_code=EXIT_OK,
+            outcome=OUTCOME_SKIPPED,
+            skipped_accounts=len(all_accounts),
+            message=msg,
+        )
 
     batch_lock = TaskRunLock(store.data_dir, entry=entry_name, account_label=f"{len(accounts)}个账号")
     try:
@@ -847,8 +870,10 @@ def run_all_accounts(
             acc_cfg.auth.music_u = acc.music_u
             acc_cfg.auth.csrf = acc.csrf
             acc_cfg.auth.raw_cookie = ""
+            acc_cfg.strategy.target_period_score = resolve_effective_target_score(acc_cfg, acc)
             acc_scope = resolve_account_scope(acc_cfg, acc)
 
+            owns_client = client_factory is None
             client = (
                 client_factory(acc_cfg, acc)
                 if client_factory is not None
@@ -871,11 +896,15 @@ def run_all_accounts(
                 acquire_lock=False,
                 entry_name=entry_name,
             )
-            summary = runner.run(
-                dry_run=effective_dry_run,
-                ignore_cooldown=ignore_cooldown,
-                force_run=force_run,
-            )
+            try:
+                summary = runner.run(
+                    dry_run=effective_dry_run,
+                    ignore_cooldown=ignore_cooldown,
+                    force_run=force_run,
+                )
+            finally:
+                if owns_client:
+                    client.close()
             batch.summaries.append(summary)
             batch.total_base += summary.base_submitted
             batch.total_extra += summary.extra_submitted
@@ -909,7 +938,7 @@ def run_all_accounts(
     finally:
         batch_lock.release()
 
-    return finalize_batch_summary(
+    result = finalize_batch_summary(
         batch,
         len(accounts),
         effective_dry_run=effective_dry_run,
@@ -917,3 +946,8 @@ def run_all_accounts(
         any_partial_or_cb=any_partial_or_cb,
         last_error_code=last_error_code,
     )
+    if paused_names:
+        result.skipped_accounts += len(paused_names)
+        result.message += f"（另跳过暂停账号 {len(paused_names)} 个）"
+    notify_batch_summary(base_cfg, result)
+    return result

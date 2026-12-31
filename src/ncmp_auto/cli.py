@@ -146,13 +146,13 @@ def _cmd_run(args: argparse.Namespace) -> int:
         return batch.exit_code
 
     strategy = RatingStrategy(cfg.strategy)
-    client = _build_client(cfg)
-    runner = TaskRunner(config=cfg, client=client, strategy=strategy, store=store, entry_name="cli")
-    summary = runner.run(
-        dry_run=cfg.strategy.dry_run,
-        ignore_cooldown=args.ignore_cooldown,
-        force_run=args.force,
-    )
+    with _build_client(cfg) as client:
+        runner = TaskRunner(config=cfg, client=client, strategy=strategy, store=store, entry_name="cli")
+        summary = runner.run(
+            dry_run=cfg.strategy.dry_run,
+            ignore_cooldown=args.ignore_cooldown,
+            force_run=args.force,
+        )
     return summary.exit_code
 
 
@@ -179,12 +179,12 @@ def _cmd_login(args: argparse.Namespace) -> int:
             return EXIT_ERROR
 
         account = None
-        client = NeteasePartnerClient(api_config=cfg.api, music_u=extracted.music_u, csrf=extracted.csrf)
-        try:
-            account = client.get_account_info()
-            print(f"  账号   : {account.nickname} (userId={account.user_id})")
-        except Exception as exc:
-            logger.warning("凭证已保存，但拉取账号昵称失败: %s", exc)
+        with NeteasePartnerClient(api_config=cfg.api, music_u=extracted.music_u, csrf=extracted.csrf) as client:
+            try:
+                account = client.get_account_info()
+                print(f"  账号   : {account.nickname} (userId={account.user_id})")
+            except Exception as exc:
+                logger.warning("凭证已保存，但拉取账号昵称失败: %s", exc)
         save_cookies(
             cfg.config_path,
             extracted.music_u,
@@ -201,66 +201,65 @@ def _cmd_login(args: argparse.Namespace) -> int:
         )
         return EXIT_OK
 
-    client = NeteasePartnerClient(api_config=cfg.api)
-
-    try:
-        unikey = client.create_qr_key()
-    except (ApiRequestError, RiskControlError) as exc:
-        logger.error("创建扫码登录会话失败: %s", exc)
-        return EXIT_ERROR
-
-    login_url = f"https://music.163.com/login?codekey={unikey}"
-    print("\n请使用网易云音乐 App 扫描以下二维码确认登录：")
-    _render_qr_terminal(login_url, args.save_qr)
-    print(f"\n备用登录链接：{login_url}\n")
-
-    deadline = time.monotonic() + max(30, int(args.timeout))
-    last_code = -1
-    while time.monotonic() < deadline:
+    with NeteasePartnerClient(api_config=cfg.api) as client:
         try:
-            status = client.poll_qr_status(unikey)
-        except RiskControlError as exc:
-            logger.error("扫码轮询触发风控: %s", exc)
-            return EXIT_RISK_CONTROL
-        except ApiRequestError as exc:
-            logger.warning("扫码轮询暂时失败: %s", exc)
-            time.sleep(2)
-            continue
-
-        if status.code != last_code:
-            if status.code == 801:
-                print("等待扫码中...")
-            elif status.code == 802:
-                print("已扫码，请在手机网易云音乐 App 上点击确认登录...")
-            last_code = status.code
-
-        if status.code == 800:
-            logger.error("二维码已过期，请重新执行 `python main.py login`。")
+            unikey = client.create_qr_key()
+        except (ApiRequestError, RiskControlError) as exc:
+            logger.error("创建扫码登录会话失败: %s", exc)
             return EXIT_ERROR
 
-        if status.code == 803:
-            if not status.music_u:
-                logger.error("扫码已确认但未解析到 MUSIC_U Cookie，请检查响应或手动配置。")
+        login_url = f"https://music.163.com/login?codekey={unikey}"
+        print("\n请使用网易云音乐 App 扫描以下二维码确认登录：")
+        _render_qr_terminal(login_url, args.save_qr)
+        print(f"\n备用登录链接：{login_url}\n")
+
+        deadline = time.monotonic() + max(30, int(args.timeout))
+        last_code = -1
+        while time.monotonic() < deadline:
+            try:
+                status = client.poll_qr_status(unikey)
+            except RiskControlError as exc:
+                logger.error("扫码轮询触发风控: %s", exc)
+                return EXIT_RISK_CONTROL
+            except ApiRequestError as exc:
+                logger.warning("扫码轮询暂时失败: %s", exc)
+                time.sleep(2)
+                continue
+
+            if status.code != last_code:
+                if status.code == 801:
+                    print("等待扫码中...")
+                elif status.code == 802:
+                    print("已扫码，请在手机网易云音乐 App 上点击确认登录...")
+                last_code = status.code
+
+            if status.code == 800:
+                logger.error("二维码已过期，请重新执行 `python main.py login`。")
                 return EXIT_ERROR
 
-            save_cookies(cfg.config_path, status.music_u, status.csrf)
-            ProgressStore(cfg.storage.data_dir).clear_risk_cooldown()
-            print(
-                f"\n登录成功！凭证已保存至 {cfg.config_path}\n"
-                f"  MUSIC_U: {mask_secret(status.music_u)}\n"
-                f"  __csrf : {mask_secret(status.csrf)}"
-            )
-            try:
-                account = client.get_account_info()
-                print(f"  账号   : {account.nickname} (userId={account.user_id})")
-            except Exception as exc:
-                logger.warning("凭证已保存，但拉取账号昵称失败: %s", exc)
-            return EXIT_OK
+            if status.code == 803:
+                if not status.music_u:
+                    logger.error("扫码已确认但未解析到 MUSIC_U Cookie，请检查响应或手动配置。")
+                    return EXIT_ERROR
 
-        time.sleep(2)
+                save_cookies(cfg.config_path, status.music_u, status.csrf)
+                ProgressStore(cfg.storage.data_dir).clear_risk_cooldown()
+                print(
+                    f"\n登录成功！凭证已保存至 {cfg.config_path}\n"
+                    f"  MUSIC_U: {mask_secret(status.music_u)}\n"
+                    f"  __csrf : {mask_secret(status.csrf)}"
+                )
+                try:
+                    account = client.get_account_info()
+                    print(f"  账号   : {account.nickname} (userId={account.user_id})")
+                except Exception as exc:
+                    logger.warning("凭证已保存，但拉取账号昵称失败: %s", exc)
+                return EXIT_OK
 
-    logger.error("扫码登录超时（%d 秒），请重试。", args.timeout)
-    return EXIT_ERROR
+            time.sleep(2)
+
+        logger.error("扫码登录超时（%d 秒），请重试。", args.timeout)
+        return EXIT_ERROR
 
 
 def _cmd_refresh(args: argparse.Namespace) -> int:
@@ -270,22 +269,22 @@ def _cmd_refresh(args: argparse.Namespace) -> int:
         logger.error("未配置 MUSIC_U，请先运行 `python main.py login`。")
         return EXIT_AUTH_EXPIRED
 
-    client = _build_client(cfg)
     store = ProgressStore(cfg.storage.data_dir)
-    old_u, old_csrf = client.music_u, client.csrf
+    with _build_client(cfg) as client:
+        old_u, old_csrf = client.music_u, client.csrf
 
-    try:
-        account = client.get_account_info()
-        new_u, new_csrf = client.refresh_token()
-    except AuthExpiredError as exc:
-        logger.error("登录态已失效，无法续期: %s", exc)
-        return EXIT_AUTH_EXPIRED
-    except RiskControlError as exc:
-        logger.error("续期触发风控拦截: %s", exc)
-        return EXIT_RISK_CONTROL
-    except ApiRequestError as exc:
-        logger.error("续期请求失败: %s", exc)
-        return EXIT_ERROR
+        try:
+            account = client.get_account_info()
+            new_u, new_csrf = client.refresh_token()
+        except AuthExpiredError as exc:
+            logger.error("登录态已失效，无法续期: %s", exc)
+            return EXIT_AUTH_EXPIRED
+        except RiskControlError as exc:
+            logger.error("续期触发风控拦截: %s", exc)
+            return EXIT_RISK_CONTROL
+        except ApiRequestError as exc:
+            logger.error("续期请求失败: %s", exc)
+            return EXIT_ERROR
 
     store.update_account_state(
         account.user_id,
@@ -314,13 +313,13 @@ def _cmd_status(args: argparse.Namespace) -> int:
             print("当前未配置多账号列表，将查询默认账号状态。")
         else:
             def _probe(acc_obj):
-                c = NeteasePartnerClient(api_config=cfg.api, music_u=acc_obj.music_u, csrf=acc_obj.csrf)
-                try:
-                    snap = fetch_status_snapshot(c)
-                    done_b, done_e = store.get_today_counts(snap.account.user_id, today)
-                    return acc_obj.name, snap, done_b, done_e, ""
-                except Exception as exc:
-                    return acc_obj.name, None, 0, 0, str(exc)
+                with NeteasePartnerClient(api_config=cfg.api, music_u=acc_obj.music_u, csrf=acc_obj.csrf) as c:
+                    try:
+                        snap = fetch_status_snapshot(c)
+                        done_b, done_e = store.get_today_counts(snap.account.user_id, today)
+                        return acc_obj.name, snap, done_b, done_e, ""
+                    except Exception as exc:
+                        return acc_obj.name, None, 0, 0, str(exc)
 
             with ThreadPoolExecutor(max_workers=4) as pool:
                 results = list(pool.map(_probe, cfg.accounts))
@@ -348,18 +347,18 @@ def _cmd_status(args: argparse.Namespace) -> int:
         logger.error("未配置 MUSIC_U，请先运行 `python main.py login`。")
         return EXIT_AUTH_EXPIRED
 
-    client = _build_client(cfg)
-    try:
-        snap = fetch_status_snapshot(client)
-    except AuthExpiredError as exc:
-        logger.error("登录态已失效: %s", exc)
-        return EXIT_AUTH_EXPIRED
-    except RiskControlError as exc:
-        logger.error("触发风控拦截: %s", exc)
-        return EXIT_RISK_CONTROL
-    except ApiRequestError as exc:
-        logger.error("查询状态失败: %s", exc)
-        return EXIT_ERROR
+    with _build_client(cfg) as client:
+        try:
+            snap = fetch_status_snapshot(client)
+        except AuthExpiredError as exc:
+            logger.error("登录态已失效: %s", exc)
+            return EXIT_AUTH_EXPIRED
+        except RiskControlError as exc:
+            logger.error("触发风控拦截: %s", exc)
+            return EXIT_RISK_CONTROL
+        except ApiRequestError as exc:
+            logger.error("查询状态失败: %s", exc)
+            return EXIT_ERROR
 
     if snap.period_anchor is not None:
         store.save_period_anchor(snap.period_anchor[0], snap.period_anchor[1])
@@ -413,23 +412,23 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         logger.error("未配置 MUSIC_U，请先运行 `python main.py login`。")
         return EXIT_AUTH_EXPIRED
 
-    client = _build_client(cfg)
-    try:
-        if args.target == "extra":
-            raw = client.get_extra_works_raw()
-        elif args.target == "home":
-            raw = client.get_partner_home_raw()
-        else:
-            raw = client.get_daily_task_raw()
-    except AuthExpiredError as exc:
-        logger.error("登录态已失效: %s", exc)
-        return EXIT_AUTH_EXPIRED
-    except RiskControlError as exc:
-        logger.error("触发风控拦截: %s", exc)
-        return EXIT_RISK_CONTROL
-    except ApiRequestError as exc:
-        logger.error("获取原始任务结构失败: %s", exc)
-        return EXIT_ERROR
+    with _build_client(cfg) as client:
+        try:
+            if args.target == "extra":
+                raw = client.get_extra_works_raw()
+            elif args.target == "home":
+                raw = client.get_partner_home_raw()
+            else:
+                raw = client.get_daily_task_raw()
+        except AuthExpiredError as exc:
+            logger.error("登录态已失效: %s", exc)
+            return EXIT_AUTH_EXPIRED
+        except RiskControlError as exc:
+            logger.error("触发风控拦截: %s", exc)
+            return EXIT_RISK_CONTROL
+        except ApiRequestError as exc:
+            logger.error("获取原始任务结构失败: %s", exc)
+            return EXIT_ERROR
 
     output = raw if args.raw else sanitize_inspect_payload(raw)
     print(json.dumps(output, ensure_ascii=False, indent=2))
@@ -542,6 +541,23 @@ def _cmd_accounts(args: argparse.Namespace) -> int:
         print(f"已删除账号: {args.target}")
         return EXIT_OK
     return EXIT_ERROR
+
+
+def _cmd_notify_test(args: argparse.Namespace) -> int:
+    from .notifier import send_notification
+
+    ensure_utf8_stdio()
+    cfg = load_config(args.config)
+    setup_logging(cfg.logging, debug=args.debug)
+    ok, msg = send_notification(
+        cfg.notify,
+        event_kind="success_summary",
+        title="ncmp-auto 测试通知",
+        body="这是一条来自 ncmp-auto 的脱敏测试消息，收到即表示通知渠道配置正常。",
+        is_test=True,
+    )
+    print(msg)
+    return 0 if ok else 1
 
 
 def _cmd_state_recover(args: argparse.Namespace) -> int:
@@ -720,6 +736,9 @@ def build_parser() -> argparse.ArgumentParser:
     recover_group.add_argument("--from-backup", action="store_true", help="归档损坏文件并从 state.json.bak 恢复")
     recover_group.add_argument("--reset", action="store_true", help="归档损坏文件并重置为空状态（历史 JSONL 保留）")
     recover_p.set_defaults(func=_cmd_state_recover)
+
+    notify_p = subparsers.add_parser("notify-test", parents=[common], help="发送一条脱敏测试通知以验证推送配置")
+    notify_p.set_defaults(func=_cmd_notify_test)
 
     return parser
 

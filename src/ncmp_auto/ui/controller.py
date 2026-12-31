@@ -17,10 +17,13 @@ from ..api import (
     fetch_status_snapshot,
     sanitize_inspect_payload,
 )
+from .. import __version__
 from ..config import resolve_account_scope, save_app_config, save_cookies, snapshot_config, upsert_cookie_account
+from ..notifier import send_notification
 from ..runner import TaskRunner, run_all_accounts
 from ..storage import get_week_id, now_cst
 from ..strategy import RatingStrategy
+from ..updater import check_github_release
 
 if TYPE_CHECKING:
     from .app import NcmpGuiApp
@@ -105,6 +108,7 @@ class AppController:
                         last_period_index=period_anchor[0] if period_anchor else None,
                         last_week_in_period=period_anchor[1] if period_anchor else None,
                         score_week_id=get_week_id(),
+                        sample_date_cst=today,
                     )
                 if period_anchor is not None:
                     app.store.save_period_anchor(period_anchor[0], period_anchor[1])
@@ -375,6 +379,8 @@ class AppController:
                 logger.exception("任务执行发生未预期异常")
                 app._dispatch(lambda e=str(exc): app._on_simple_error("运行异常", e, "异常"))
                 return
+            finally:
+                client.close()
             app._dispatch(lambda s=summary: app._on_run_finished(s))
 
         threading.Thread(target=_worker, daemon=True).start()
@@ -438,3 +444,73 @@ class AppController:
         th = threading.Thread(target=_worker, daemon=True)
         th.start()
         return th
+
+    def send_test_notification_async(self) -> None:
+        """Validate current form notification config and send a redacted test message in background."""
+        app = self.app
+        mb = _gui_attr("messagebox", messagebox)
+        try:
+            cfg_snap = snapshot_config(app._collect_and_validate_config())
+        except ValueError as exc:
+            mb.showerror("通知配置无效", str(exc), parent=app.root)
+            return
+
+        notify_cfg = cfg_snap.notify
+        app.show_toast("正在发送测试通知...", tone="info")
+
+        def _worker() -> None:
+            ok, msg = send_notification(
+                notify_cfg,
+                event_kind="success_summary",
+                title="ncmp-auto 测试通知",
+                body="这是一条来自图形界面的脱敏测试消息，收到即表示当前通知渠道配置正常。",
+                is_test=True,
+            )
+
+            def _apply() -> None:
+                if ok:
+                    logger.info("测试通知发送成功: %s", msg)
+                    app.show_toast(msg, tone="success")
+                    mb.showinfo("测试通知已发送", msg, parent=app.root)
+                else:
+                    logger.warning("测试通知未成功: %s", msg)
+                    app.show_toast(msg, tone="warning")
+                    mb.showwarning("测试通知失败", msg, parent=app.root)
+
+            app._dispatch(_apply)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def check_updates_async(self) -> None:
+        """Read-only GitHub Releases API check running off the main thread."""
+        import webbrowser
+
+        app = self.app
+        mb = _gui_attr("messagebox", messagebox)
+        app.show_toast("正在检查新版本...", tone="info")
+
+        def _worker() -> None:
+            res = check_github_release(__version__)
+
+            def _apply() -> None:
+                if not res.ok:
+                    app.show_toast(res.message, tone="warning")
+                    mb.showwarning("检查更新失败", res.message, parent=app.root)
+                    return
+                if res.has_update:
+                    app.show_toast(res.message, tone="info")
+                    notes = f"\n\n更新说明：\n{res.release_notes}" if res.release_notes else ""
+                    open_it = mb.askyesno(
+                        "发现新版本",
+                        f"{res.message}{notes}\n\n是否在浏览器中打开 GitHub Release 页面？\n（本程序不会自动下载或执行远程文件）",
+                        parent=app.root,
+                    )
+                    if open_it and res.html_url:
+                        webbrowser.open(res.html_url)
+                else:
+                    app.show_toast(res.message, tone="success")
+                    mb.showinfo("已是最新版本", res.message, parent=app.root)
+
+            app._dispatch(_apply)
+
+        threading.Thread(target=_worker, daemon=True).start()

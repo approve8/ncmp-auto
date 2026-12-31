@@ -6,11 +6,154 @@ import math
 import random
 from dataclasses import dataclass, field
 from datetime import date, timedelta
-from typing import Iterable
+from typing import Any, Iterable, Mapping
 
 RATE_MODE = "manual_rate"
-# auto_skip keeps the existing <330 qualification guard active: it can only turn a rest day into a rating day.
+# auto_skip keeps the qualification/target guard active: it can only turn a rest day into a rating day.
 SKIP_MODE = "auto_skip"
+
+
+@dataclass(frozen=True)
+class ObservedDailyRate:
+    """Empirical daily score rate derived from real synced official period score snapshots."""
+
+    rate: float | None
+    sample_days: int
+    score_delta: float
+    completed_days_between: int
+    source_label: str
+
+
+@dataclass(frozen=True)
+class TargetProgressStatus:
+    """Read-only health check comparing current period plan against the target score."""
+
+    target_score: float
+    current_score: float
+    score_source: str
+    daily_pts: float
+    remaining_days: int
+    planned_rate_days: int
+    projected_score: float
+    gap_to_target: float
+    max_reachable: float
+    on_track: bool
+    feasible: bool
+    needs_replan: bool
+
+
+def estimate_observed_daily_pts(
+    samples: Iterable[Mapping[str, Any]],
+    *,
+    completed_dates: Iterable[str],
+    period_dates: Iterable[str] | None = None,
+    period_index: int | None = None,
+) -> ObservedDailyRate:
+    """Estimate actual points gained per completed evaluation day from synced official samples.
+
+    Strictly returns `rate=None` when fewer than 2 distinct valid sample dates exist or when
+    the delta/day count is insufficient or implausible — never fabricates a number.
+    """
+    period_set = set(period_dates) if period_dates is not None else None
+    done_set = set(completed_dates)
+
+    by_date: dict[str, float] = {}
+    for item in samples:
+        if not isinstance(item, Mapping):
+            continue
+        d_str = str(item.get("date") or "").strip()
+        raw_sc = item.get("score")
+        if not d_str or isinstance(raw_sc, bool) or not isinstance(raw_sc, (int, float)):
+            continue
+        if period_index is not None and item.get("period_index") != period_index:
+            continue
+        if period_set is not None and d_str not in period_set:
+            continue
+        by_date[d_str] = float(raw_sc)
+
+    ordered = sorted(by_date.items(), key=lambda kv: kv[0])
+    if len(ordered) < 2:
+        return ObservedDailyRate(
+            rate=None,
+            sample_days=len(ordered),
+            score_delta=0.0,
+            completed_days_between=0,
+            source_label="样本不足，沿用公式估算",
+        )
+
+    first_date, first_score = ordered[0]
+    last_date, last_score = ordered[-1]
+    delta = last_score - first_score
+    days_between = sum(1 for d in done_set if first_date < d <= last_date)
+    if delta <= 0 or days_between <= 0:
+        return ObservedDailyRate(
+            rate=None,
+            sample_days=len(ordered),
+            score_delta=round(delta, 2),
+            completed_days_between=days_between,
+            source_label="样本不足，沿用公式估算",
+        )
+
+    raw_rate = delta / days_between
+    if not (1.0 <= raw_rate <= 60.0):
+        return ObservedDailyRate(
+            rate=None,
+            sample_days=len(ordered),
+            score_delta=round(delta, 2),
+            completed_days_between=days_between,
+            source_label="样本波动过大，沿用公式估算",
+        )
+
+    rate = round(raw_rate, 1)
+    return ObservedDailyRate(
+        rate=rate,
+        sample_days=len(ordered),
+        score_delta=round(delta, 2),
+        completed_days_between=days_between,
+        source_label=f"本期实测 {rate:g} 分/天（{len(ordered)}天采样/{days_between}评定日）",
+    )
+
+
+def evaluate_target_progress(
+    period_weeks: list[list[str]],
+    *,
+    today_str: str,
+    target_score: float,
+    current_score: float,
+    score_source: str,
+    daily_pts: float,
+    completed_dates: Iterable[str] = (),
+    effective_plan: Mapping[str, str] | None = None,
+) -> TargetProgressStatus:
+    """Evaluate whether the current period plan stays on track to reach `target_score`."""
+    done = set(completed_dates)
+    plan_map = effective_plan or {}
+    remaining = [d for wk in period_weeks for d in wk if d >= today_str and d not in done]
+    planned_rate = [d for d in remaining if plan_map.get(d) not in {"manual_skip", "auto_skip"}]
+
+    pts_per_day = max(0.0, float(daily_pts))
+    cur = float(current_score)
+    tgt = float(target_score)
+    projected = cur + len(planned_rate) * pts_per_day
+    max_reach = cur + len(remaining) * pts_per_day
+    gap = max(0.0, tgt - cur)
+    on_track = projected + 1e-9 >= tgt
+    feasible = max_reach + 1e-9 >= tgt
+    needs_replan = (not on_track) and (len(remaining) > len(planned_rate))
+    return TargetProgressStatus(
+        target_score=tgt,
+        current_score=cur,
+        score_source=score_source,
+        daily_pts=pts_per_day,
+        remaining_days=len(remaining),
+        planned_rate_days=len(planned_rate),
+        projected_score=projected,
+        gap_to_target=gap,
+        max_reachable=max_reach,
+        on_track=on_track,
+        feasible=feasible,
+        needs_replan=needs_replan,
+    )
 
 
 @dataclass

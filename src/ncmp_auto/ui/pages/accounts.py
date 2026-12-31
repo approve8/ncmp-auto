@@ -66,16 +66,18 @@ class AccountsPage(ttk.Frame):
         table_inner = ttk.Frame(table_wrap, style="Card.TFrame")
         table_inner.pack(fill="both", expand=True, padx=1, pady=1)
 
-        columns = ("active", "name", "user_id", "nickname", "cookie", "status", "updated")
+        columns = ("active", "enabled", "name", "user_id", "nickname", "target", "cookie", "status", "updated")
         app.accounts_tree = ttk.Treeview(table_inner, columns=columns, show="headings", selectmode="browse", height=7)
         headings = {
-            "active": ("当前", 62),
-            "name": ("备注名", 128),
-            "user_id": ("userId", 106),
-            "nickname": ("网易云昵称", 128),
-            "cookie": ("MUSIC_U (脱敏)", 132),
-            "status": ("校验状态", 98),
-            "updated": ("更新时间", 142),
+            "active": ("当前", 58),
+            "enabled": ("批量参与", 70),
+            "name": ("备注名", 116),
+            "user_id": ("userId", 96),
+            "nickname": ("网易云昵称", 112),
+            "target": ("目标分", 88),
+            "cookie": ("MUSIC_U (脱敏)", 118),
+            "status": ("校验状态", 88),
+            "updated": ("更新时间", 136),
         }
         for col, (title, width) in headings.items():
             app.accounts_tree.heading(col, text=title)
@@ -98,6 +100,8 @@ class AccountsPage(ttk.Frame):
         row_actions = ttk.Frame(list_card.inner, style="Card.TFrame")
         row_actions.pack(fill="x")
         ttk.Button(row_actions, text="设为当前账号", style="Compact.TButton", command=self._switch_selected).pack(side="left", padx=(0, 6))
+        ttk.Button(row_actions, text="启用/暂停批量", style="Compact.TButton", command=self._toggle_enabled_selected).pack(side="left", padx=(0, 6))
+        ttk.Button(row_actions, text="设专属目标分", style="Compact.TButton", command=self._set_target_selected).pack(side="left", padx=(0, 6))
         ttk.Button(row_actions, text="重命名备注", style="Compact.TButton", command=self._rename_selected).pack(side="left", padx=(0, 6))
         ttk.Button(row_actions, text="删除账号", style="Danger.TButton", command=self._delete_selected).pack(side="left")
         ttk.Button(row_actions, text="打开独立管理弹窗", style="Compact.TButton", command=app._open_cookie_manager).pack(side="right")
@@ -176,16 +180,24 @@ class AccountsPage(ttk.Frame):
             self._empty_panel.lift()
             return
         self._empty_panel.place_forget()
+        global_target = float(self.app.cfg.strategy.target_period_score)
         for acc in self.app.cfg.accounts:
+            tgt_text = (
+                f"{acc.target_period_score:g}"
+                if (acc.target_period_score is not None and acc.target_period_score > 0)
+                else f"继承({global_target:g})"
+            )
             tree.insert(
                 "",
                 "end",
                 iid=acc.id,
                 values=(
                     "● 当前" if acc.id == active_id else "",
+                    "启用" if getattr(acc, "enabled", True) else "暂停",
                     acc.name,
                     acc.user_id or "-",
                     acc.nickname or "-",
+                    tgt_text,
                     mask_secret(acc.music_u),
                     self._statuses.get(acc.id, "未检测"),
                     acc.updated_at or "-",
@@ -252,6 +264,57 @@ class AccountsPage(ttk.Frame):
         if self.app._running:
             return
         _PasteCookieAccountDialog(self.app.root, self.app.cfg, on_added=self._on_new_account, palette=self.app.palette)
+
+    def _toggle_enabled_selected(self) -> None:
+        acc_id = self._selected_id()
+        if not acc_id:
+            self.app.show_toast("请先选择一个账号", tone="warning")
+            return
+        acc = find_cookie_account(self.app.cfg, acc_id)
+        if acc is None:
+            return
+        acc.enabled = not getattr(acc, "enabled", True)
+        save_app_config(self.app.cfg)
+        self.refresh_table(select_id=acc.id)
+        state_lbl = "启用" if acc.enabled else "暂停"
+        self.app.show_toast(f"账号「{acc.name}」批量任务已设为：{state_lbl}", tone="success")
+
+    def _set_target_selected(self) -> None:
+        acc_id = self._selected_id()
+        if not acc_id:
+            self.app.show_toast("请先选择一个账号", tone="warning")
+            return
+        acc = find_cookie_account(self.app.cfg, acc_id)
+        if acc is None:
+            return
+        cur_val = f"{acc.target_period_score:g}" if acc.target_period_score else ""
+        raw = simpledialog.askstring(
+            "设置账号专属目标分数",
+            f"为账号「{acc.name}」设置本期专属目标分数（留空表示继承全局默认 {self.app.cfg.strategy.target_period_score:g} 分）：",
+            initialvalue=cur_val,
+            parent=self.app.root,
+        )
+        if raw is None:
+            return
+        cleaned = raw.strip()
+        if not cleaned:
+            acc.target_period_score = None
+            toast_msg = f"账号「{acc.name}」已恢复继承全局目标分"
+        else:
+            try:
+                val = float(cleaned)
+                if val <= 0:
+                    raise ValueError("必须大于 0")
+            except ValueError:
+                messagebox.showwarning("输入无效", "请输入大于 0 的数字，或留空继承全局默认。", parent=self.app.root)
+                return
+            acc.target_period_score = val
+            toast_msg = f"账号「{acc.name}」专属目标分已设为 {val:g}"
+        save_app_config(self.app.cfg)
+        self.refresh_table(select_id=acc.id)
+        self.app._refresh_calendar_view()
+        self.app._refresh_dashboard_cards()
+        self.app.show_toast(toast_msg, tone="success")
 
     def _rename_selected(self) -> None:
         acc_id = self._selected_id()
@@ -320,16 +383,16 @@ class AccountsPage(ttk.Frame):
             total = len(snapshot)
 
             def _one(acc: CookieAccount) -> tuple[str, str, str, str]:
-                client = NeteasePartnerClient(api_config=api_cfg, music_u=acc.music_u, csrf=acc.csrf)
-                try:
-                    info = client.get_account_info()
-                    return (acc.id, "有效 ✓", info.user_id, info.nickname)
-                except AuthExpiredError:
-                    return (acc.id, "已失效 ✗", "", "")
-                except RiskControlError:
-                    return (acc.id, "风控 ⚠️", "", "")
-                except ApiRequestError:
-                    return (acc.id, "网络异常", "", "")
+                with NeteasePartnerClient(api_config=api_cfg, music_u=acc.music_u, csrf=acc.csrf) as client:
+                    try:
+                        info = client.get_account_info()
+                        return (acc.id, "有效 ✓", info.user_id, info.nickname)
+                    except AuthExpiredError:
+                        return (acc.id, "已失效 ✗", "", "")
+                    except RiskControlError:
+                        return (acc.id, "风控 ⚠️", "", "")
+                    except ApiRequestError:
+                        return (acc.id, "网络异常", "", "")
 
             done = 0
             with ThreadPoolExecutor(max_workers=4) as pool:
@@ -342,10 +405,7 @@ class AccountsPage(ttk.Frame):
                     def _stream(a_id: str = aid, s_val: str = st, d: int = done) -> None:
                         self._statuses[a_id] = s_val
                         if self.app.accounts_tree.exists(a_id):
-                            vals = list(self.app.accounts_tree.item(a_id, "values"))
-                            if len(vals) >= 6:
-                                vals[5] = s_val
-                                self.app.accounts_tree.item(a_id, values=vals)
+                            self.app.accounts_tree.set(a_id, "status", s_val)
                         self.app.accounts_hint_var.set(f"正在并发检测 {d}/{total}...")
 
                     self.app._dispatch(_stream)

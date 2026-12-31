@@ -80,7 +80,7 @@ class QrLoginDialog(tk.Toplevel):
         self._closed = threading.Event()
         self._dispatcher = UiDispatcher()
         self._timers = TimerRegistry(self)
-        self._client = NeteasePartnerClient(api_config=cfg.api)
+        self._client: NeteasePartnerClient | None = None
         self._login_url = ""
 
         container = ttk.Frame(self, padding=18, style="Card.TFrame")
@@ -152,6 +152,9 @@ class QrLoginDialog(tk.Toplevel):
         self._closed.set()
         self._timers.cancel_all()
         self._dispatcher.close()
+        if self._client is not None:
+            self._client.close()
+            self._client = None
         try:
             self.grab_release()
         except tk.TclError:
@@ -212,12 +215,18 @@ class QrLoginDialog(tk.Toplevel):
         self.status_var.set("正在获取登录二维码...")
         self.canvas.delete("all")
         self.canvas.create_text(140, 140, text="加载中...", fill="#5E6675", font=(FONT_FAMILY, 10))
-        self._client = NeteasePartnerClient(api_config=self.cfg.api)
-        threading.Thread(target=self._worker, daemon=True).start()
+        if self._client is not None:
+            self._client.close()
+        client = NeteasePartnerClient(api_config=self.cfg.api)
+        self._client = client
+        threading.Thread(target=self._worker, args=(client,), daemon=True).start()
 
-    def _worker(self) -> None:
+    def _worker(self, client: NeteasePartnerClient | None = None) -> None:
+        active_client = client or self._client
+        if active_client is None:
+            return
         try:
-            unikey = self._client.create_qr_key()
+            unikey = active_client.create_qr_key()
         except (ApiRequestError, RiskControlError) as exc:
             self._dispatch(lambda err=str(exc): self._on_error(f"获取二维码失败：{err}"))
             return
@@ -239,7 +248,7 @@ class QrLoginDialog(tk.Toplevel):
             if self._closed.wait(2.0):
                 return
             try:
-                status = self._client.poll_qr_status(unikey)
+                status = active_client.poll_qr_status(unikey)
             except RiskControlError as exc:
                 self._dispatch(
                     lambda err=str(exc): self._on_error(
@@ -265,7 +274,7 @@ class QrLoginDialog(tk.Toplevel):
                 save_cookies(self.cfg.config_path, status.music_u, status.csrf)
                 account: AccountInfo | None = None
                 try:
-                    account = self._client.get_account_info()
+                    account = active_client.get_account_info()
                 except Exception:
                     pass
                 self._dispatch(lambda u=status.music_u, c=status.csrf, acc=account: self._finish(u, c, acc))
@@ -566,9 +575,9 @@ class CookieLoginDialog(tk.Toplevel):
     def _verify_and_save(self, music_u: str, csrf: str) -> None:
         mb = _gui_attr("messagebox", messagebox)
         account: AccountInfo | None = None
-        client = NeteasePartnerClient(api_config=self.cfg.api, music_u=music_u, csrf=csrf)
         try:
-            account = client.get_account_info()
+            with NeteasePartnerClient(api_config=self.cfg.api, music_u=music_u, csrf=csrf) as client:
+                account = client.get_account_info()
         except AuthExpiredError as exc:
             msg = str(exc)
             logger.error("提取到的 Cookie 未通过登录校验: %s", msg)
@@ -757,9 +766,9 @@ class _PasteCookieAccountDialog(tk.Toplevel):
         self.status_var.set("正在校验账号信息...")
 
         def _worker() -> None:
-            client = NeteasePartnerClient(api_config=self.cfg.api, music_u=music_u, csrf=csrf)
             try:
-                account = client.get_account_info()
+                with NeteasePartnerClient(api_config=self.cfg.api, music_u=music_u, csrf=csrf) as client:
+                    account = client.get_account_info()
             except AuthExpiredError as exc:
                 msg = str(exc)
                 self._dispatch(
@@ -1079,16 +1088,16 @@ class CookieManagerDialog(tk.Toplevel):
             total = len(snapshot)
 
             def _check_one(acc: CookieAccount) -> tuple[str, str, str, str]:
-                client = NeteasePartnerClient(api_config=api_cfg, music_u=acc.music_u, csrf=acc.csrf)
-                try:
-                    info = client.get_account_info()
-                    return (acc.id, "有效 ✓", info.user_id, info.nickname)
-                except AuthExpiredError:
-                    return (acc.id, "已失效 ✗", "", "")
-                except RiskControlError:
-                    return (acc.id, "风控 ⚠️", "", "")
-                except ApiRequestError:
-                    return (acc.id, "网络异常", "", "")
+                with NeteasePartnerClient(api_config=api_cfg, music_u=acc.music_u, csrf=acc.csrf) as client:
+                    try:
+                        info = client.get_account_info()
+                        return (acc.id, "有效 ✓", info.user_id, info.nickname)
+                    except AuthExpiredError:
+                        return (acc.id, "已失效 ✗", "", "")
+                    except RiskControlError:
+                        return (acc.id, "风控 ⚠️", "", "")
+                    except ApiRequestError:
+                        return (acc.id, "网络异常", "", "")
 
             done_cnt = 0
             with ThreadPoolExecutor(max_workers=4) as pool:
@@ -1141,6 +1150,190 @@ class CookieManagerDialog(tk.Toplevel):
         self._closed.set()
         self._timers.cancel_all()
         self._dispatcher.close()
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        try:
+            self.destroy()
+        except tk.TclError:
+            pass
+
+
+class OnboardingWizardDialog(tk.Toplevel):
+    """Lightweight 3-step onboarding wizard for first-time setup (cookie -> preset -> offline sim)."""
+
+    def __init__(
+        self,
+        parent: tk.Misc,
+        *,
+        palette: ThemePalette,
+        initial_target: float = 340.0,
+        skip_default: bool = False,
+        on_import_cookie: Callable[[], None] | None = None,
+        on_paste_cookie: Callable[[], None] | None = None,
+        on_apply_preset: Callable[[str, float], None] | None = None,
+        on_run_sim: Callable[[], None] | None = None,
+        on_skip_changed: Callable[[bool], None] | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._palette = palette
+        self._on_import_cookie = on_import_cookie
+        self._on_paste_cookie = on_paste_cookie
+        self._on_apply_preset = on_apply_preset
+        self._on_run_sim = on_run_sim
+        self._on_skip_changed = on_skip_changed
+        self._step = 0
+
+        self.title("新手引导 · 3 步快速开始")
+        self.configure(bg=palette.bg_card)
+        self.resizable(False, False)
+        self.transient(parent.winfo_toplevel())
+
+        from ..config import STRATEGY_PRESETS
+
+        self._presets = STRATEGY_PRESETS
+        self.preset_var = tk.StringVar(value=STRATEGY_PRESETS[0].key)
+        self.target_var = tk.StringVar(value=f"{initial_target:g}")
+        self.skip_var = tk.BooleanVar(value=bool(skip_default))
+
+        root_box = ttk.Frame(self, padding=18, style="Card.TFrame")
+        root_box.pack(fill="both", expand=True)
+
+        self._step_title_var = tk.StringVar(value="")
+        ttk.Label(root_box, textvariable=self._step_title_var, style="CardTitle.TLabel").pack(anchor="w", pady=(0, 10))
+
+        self._body = ttk.Frame(root_box, style="Card.TFrame", width=430, height=175)
+        self._body.pack(fill="both", expand=True, pady=(0, 12))
+        self._body.pack_propagate(False)
+
+        footer = ttk.Frame(root_box, style="Card.TFrame")
+        footer.pack(fill="x")
+        ttk.Checkbutton(
+            footer,
+            text="下次启动不再提示",
+            variable=self.skip_var,
+            style="Card.TCheckbutton",
+            command=self._emit_skip,
+        ).pack(side="left")
+
+        self._next_btn = ttk.Button(footer, text="下一步", style="Accent.TButton", command=self._next)
+        self._next_btn.pack(side="right")
+        self._prev_btn = ttk.Button(footer, text="上一步", style="Compact.TButton", command=self._prev)
+        self._prev_btn.pack(side="right", padx=(0, 6))
+        ttk.Button(footer, text="关闭", style="Compact.TButton", command=self._close).pack(side="right", padx=(0, 6))
+
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.bind("<Escape>", lambda _e: self._close())
+        self._render_step()
+
+        self.update_idletasks()
+        top = parent.winfo_toplevel()
+        x = top.winfo_rootx() + max((top.winfo_width() - self.winfo_reqwidth()) // 2, 0)
+        y = top.winfo_rooty() + max((top.winfo_height() - self.winfo_reqheight()) // 2, 0)
+        self.geometry(f"+{x}+{y}")
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+
+    def _emit_skip(self) -> None:
+        if self._on_skip_changed is not None:
+            self._on_skip_changed(bool(self.skip_var.get()))
+
+    def _render_step(self) -> None:
+        for w in self._body.winfo_children():
+            w.destroy()
+
+        if self._step == 0:
+            self._step_title_var.set("第 1/3 步：导入网易云账号 Cookie")
+            ttk.Label(
+                self._body,
+                text="推荐通过独立临时浏览器登录自动提取 Cookie（无需安装插件，也不影响原有浏览器），或从剪贴板智能识别导入。",
+                style="CardSub.TLabel",
+                wraplength=410,
+                justify="left",
+            ).pack(anchor="w", pady=(0, 12))
+            btns = ttk.Frame(self._body, style="Card.TFrame")
+            btns.pack(anchor="w")
+            ttk.Button(
+                btns,
+                text="一键提取 Cookie",
+                style="Accent.TButton",
+                command=lambda: self._on_import_cookie() if self._on_import_cookie else None,
+            ).pack(side="left", padx=(0, 8))
+            ttk.Button(
+                btns,
+                text="剪贴板粘贴导入",
+                style="Compact.TButton",
+                command=lambda: self._on_paste_cookie() if self._on_paste_cookie else None,
+            ).pack(side="left")
+            ttk.Label(self._body, text="也可以先点“下一步”稍后在「账号管理」配置。", style="CardMuted.TLabel").pack(anchor="w", pady=(14, 0))
+            self._prev_btn.config(state="disabled")
+            self._next_btn.config(text="下一步")
+        elif self._step == 1:
+            self._step_title_var.set("第 2/3 步：选择策略预设与本期目标分数")
+            for preset in self._presets:
+                ttk.Radiobutton(
+                    self._body,
+                    text=f"{preset.label} — {preset.summary}",
+                    value=preset.key,
+                    variable=self.preset_var,
+                    style="Card.TRadiobutton",
+                ).pack(anchor="w", pady=4)
+            trow = ttk.Frame(self._body, style="Card.TFrame")
+            trow.pack(anchor="w", pady=(12, 0))
+            ttk.Label(trow, text="本期目标分数：", style="CardSub.TLabel").pack(side="left")
+            ttk.Entry(trow, textvariable=self.target_var, width=10).pack(side="left", padx=(4, 4))
+            ttk.Label(trow, text="分（建议 ≥340 分稳妥保级）", style="CardMuted.TLabel").pack(side="left")
+            self._prev_btn.config(state="normal")
+            self._next_btn.config(text="应用预设并下一步")
+        else:
+            self._step_title_var.set("第 3/3 步：离线模拟体验（零网络请求）")
+            ttk.Label(
+                self._body,
+                text="建议先运行一次完全离线模拟演练，验证日历、历史记录与界面状态是否正常。演练不会联网，也不会改动正式计数。",
+                style="CardSub.TLabel",
+                wraplength=410,
+                justify="left",
+            ).pack(anchor="w", pady=(0, 14))
+            ttk.Button(
+                self._body,
+                text="运行离线模拟演练",
+                style="Accent.TButton",
+                command=lambda: self._on_run_sim() if self._on_run_sim else None,
+            ).pack(anchor="w")
+            ttk.Label(
+                self._body,
+                text="点击“完成”即可进入控制台（随时可在「诊断中心」重新打开引导）。",
+                style="CardMuted.TLabel",
+            ).pack(anchor="w", pady=(14, 0))
+            self._prev_btn.config(state="normal")
+            self._next_btn.config(text="完成")
+
+    def _prev(self) -> None:
+        if self._step > 0:
+            self._step -= 1
+            self._render_step()
+
+    def _next(self) -> None:
+        if self._step == 1 and self._on_apply_preset is not None:
+            try:
+                tgt = float(self.target_var.get().strip() or "340")
+                if tgt <= 0:
+                    tgt = 340.0
+            except ValueError:
+                tgt = 340.0
+            self._on_apply_preset(self.preset_var.get(), tgt)
+        if self._step < 2:
+            self._step += 1
+            self._render_step()
+        else:
+            self._emit_skip()
+            self._close()
+
+    def _close(self) -> None:
+        self._emit_skip()
         try:
             self.grab_release()
         except tk.TclError:

@@ -74,6 +74,7 @@ def save_cookies(
             "api": asdict(defaults.api),
             "storage": asdict(defaults.storage),
             "logging": asdict(defaults.logging),
+            "notify": asdict(defaults.notify),
         }
 
     auth_section = data.get("auth")
@@ -123,6 +124,7 @@ def save_app_config(cfg: AppConfig) -> None:
         ("api", cfg.api),
         ("storage", cfg.storage),
         ("logging", cfg.logging),
+        ("notify", cfg.notify),
     ):
         existing = data.get(section_name)
         merged = dict(existing) if isinstance(existing, dict) else {}
@@ -131,6 +133,10 @@ def save_app_config(cfg: AppConfig) -> None:
             for key, env_val in cfg.env_auth_overrides.items():
                 if section_dict.get(key) == env_val:
                     section_dict[key] = cfg.file_auth_snapshot.get(key, "")
+        elif section_name == "notify" and cfg.env_notify_overrides:
+            for key, env_val in cfg.env_notify_overrides.items():
+                if section_dict.get(key) == env_val:
+                    section_dict[key] = cfg.file_notify_snapshot.get(key, "")
         merged.update(section_dict)
         data[section_name] = merged
 

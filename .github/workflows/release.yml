@@ -1,0 +1,56 @@
+name: Release Windows Portable Bundle
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt pyinstaller
+
+      - name: Run offline unit tests
+        run: python -m unittest discover -s tests -q
+
+      - name: Build portable Windows zip
+        shell: pwsh
+        run: ./scripts/build_windows.ps1 -PythonExe python
+
+      - name: Security audit portable zip
+        run: |
+          python -c "import glob, re, zipfile; zips = glob.glob('dist/ncmp-auto-v*-windows.zip'); assert zips, 'No zip found'; bad_re = re.compile(r'(?i)(^|/)(config/setting\.ya?ml|config/setting\.json|data/|logs/|\.git/|\.env|.*state\.json|.*history\.jsonl|.*\.log$)'); bad = []; [bad.extend(n for n in zipfile.ZipFile(z).namelist() if bad_re.search(n) and not n.lower().endswith('setting.example.yaml')) for z in zips]; print('AUDITED_ZIPS=', zips, 'BAD=', bad); raise SystemExit(1 if bad else 0)"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ncmp-auto-windows
+          path: dist/ncmp-auto-v*-windows.zip
+          retention-days: 14
+
+      - name: Attach zip to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "${{ github.ref_name }} 正式版"
+          body_path: .github/RELEASE_NOTES.md
+          files: dist/ncmp-auto-v*-windows.zip

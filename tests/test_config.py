@@ -275,6 +275,53 @@ class TestConfig(unittest.TestCase):
                 apply_validated_updates(reloaded, strategy_updates={"target_period_score": 0})
             self.assertEqual(reloaded.strategy.target_period_score, 460.0)
 
+    def test_notify_env_not_persisted_and_account_enabled_target_compat(self) -> None:
+        from ncmp_auto.config import resolve_effective_target_score
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "setting.yaml"
+            # Legacy account entry without `enabled` or `target_period_score`
+            cfg_path.write_text(
+                yaml.safe_dump(
+                    {
+                        "accounts": [
+                            {"id": "a1", "name": "Main", "music_u": "tok1", "user_id": "1001"},
+                            {
+                                "id": "a2",
+                                "name": "Alt",
+                                "music_u": "tok2",
+                                "user_id": "1002",
+                                "enabled": False,
+                                "target_period_score": 480,
+                            },
+                        ],
+                        "active_account_id": "a1",
+                        "strategy": {"target_period_score": 350},
+                        "notify": {"enabled": False, "webhook_url": "", "secret": ""},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env_vars = {
+                "NCM_NOTIFY_ENABLED": "true",
+                "NCM_NOTIFY_CHANNEL": "feishu",
+                "NCM_NOTIFY_WEBHOOK": "https://secret.example.com/hook",
+                "NCM_NOTIFY_SECRET": "topsecret",
+            }
+            with mock.patch.dict(os.environ, env_vars, clear=False):
+                cfg = load_config(cfg_path)
+                self.assertTrue(cfg.accounts[0].enabled)
+                self.assertIsNone(cfg.accounts[0].target_period_score)
+                self.assertEqual(resolve_effective_target_score(cfg, cfg.accounts[0]), 350.0)
+                self.assertFalse(cfg.accounts[1].enabled)
+                self.assertEqual(resolve_effective_target_score(cfg, cfg.accounts[1]), 480.0)
+                self.assertEqual(cfg.notify.channel_type, "feishu")
+                save_app_config(cfg)
+
+            raw = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+            self.assertEqual(raw["notify"]["webhook_url"], "")
+            self.assertEqual(raw["notify"]["secret"], "")
+
 
 if __name__ == "__main__":
     unittest.main()

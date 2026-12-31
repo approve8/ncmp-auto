@@ -11,6 +11,7 @@ from tkinter.scrolledtext import ScrolledText
 from typing import TYPE_CHECKING
 
 from ...config import resolve_account_scope
+from ...locks import inspect_task_lock
 from ...storage import StorageError
 from ..lifecycle import open_directory
 from ..theme import MONO_FAMILY, ThemePalette
@@ -78,6 +79,8 @@ class DiagnosticsPage(ttk.Frame):
         )
         self.recover_btn.pack(side="left", padx=(0, 8))
         ttk.Button(act_row, text="执行离线模拟自检", style="Compact.TButton", command=app._start_offline_sim_async).pack(side="left", padx=(0, 8))
+        ttk.Button(act_row, text="重新打开新手引导", style="Compact.TButton", command=app.open_onboarding_wizard).pack(side="left", padx=(0, 8))
+        ttk.Button(act_row, text="检查新版本", style="Compact.TButton", command=app.controller.check_updates_async).pack(side="left", padx=(0, 8))
         ttk.Button(act_row, text="打开数据目录", style="Compact.TButton", command=lambda: open_directory(Path(app.cfg.storage.data_dir))).pack(side="right", padx=(6, 0))
         ttk.Button(act_row, text="打开日志目录", style="Compact.TButton", command=lambda: open_directory(Path(app.cfg.logging.log_dir))).pack(side="right")
 
@@ -177,16 +180,8 @@ class DiagnosticsPage(ttk.Frame):
         else:
             self._set_item("history", "neutral", "0 条", "尚未产生历史记录")
 
-        # lock check (reads sibling metadata file written by TaskRunLock; never blocks Windows byte locks)
-        info_path = app.store.data_dir / "ncmp_run.lock.info"
-        lock_info: dict[str, object] | None = None
-        if info_path.is_file():
-            try:
-                raw = json.loads(info_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict) and raw:
-                    lock_info = raw
-            except Exception:
-                lock_info = None
+        # Probe actual OS lock state so stale `.lock.info` files left by crashes self-heal
+        lock_info = inspect_task_lock(app.store.data_dir)
         if lock_info:
             self._set_item(
                 "lock",

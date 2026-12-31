@@ -10,6 +10,7 @@ from ..lifecycle import open_directory
 from ..prefs import DEFAULT_HEIGHT, DEFAULT_WIDTH
 from ..theme import ThemePalette
 from ..widgets import CardFrame, StatusBadge
+from ...config import STRATEGY_PRESETS
 
 if TYPE_CHECKING:
     from ..app import NcmpGuiApp
@@ -101,7 +102,19 @@ class SettingsPage(ttk.Frame):
         base_card = CardFrame(app.settings_inner, p, padding=(14, 12))
         base_card.pack(fill="x", pady=(0, 12))
         self._cards.append(base_card)
-        ttk.Label(base_card.inner, text="评定基础策略", style="CardTitle.TLabel").pack(anchor="w", pady=(0, 8))
+        ttk.Label(base_card.inner, text="评定基础策略", style="CardTitle.TLabel").pack(anchor="w", pady=(0, 6))
+
+        preset_row = ttk.Frame(base_card.inner, style="Card.TFrame")
+        preset_row.pack(fill="x", pady=(0, 8))
+        ttk.Label(preset_row, text="场景预设:", style="CardSub.TLabel").pack(side="left", padx=(0, 8))
+        for preset in STRATEGY_PRESETS:
+            ttk.Button(
+                preset_row,
+                text=preset.label,
+                style="Compact.TButton",
+                command=lambda k=preset.key: app.apply_strategy_preset_to_form(k),
+            ).pack(side="left", padx=(0, 6))
+        ttk.Label(preset_row, text="（仅填充表单，需点击“保存配置”生效）", style="CardMuted.TLabel").pack(side="left", padx=(4, 0))
 
         g2 = ttk.Frame(base_card.inner, style="Card.TFrame")
         g2.pack(fill="x")
@@ -224,6 +237,70 @@ class SettingsPage(ttk.Frame):
 
         ttk.Label(g4, text="三维度名称 (逗号分隔):", style="CardSub.TLabel").grid(row=5, column=0, sticky="w", pady=4, padx=(0, 8))
         ttk.Entry(g4, textvariable=app.var_multi_dim_names).grid(row=5, column=1, columnspan=3, sticky="ew", pady=4)
+
+        # Card 5: Notification Center (Webhook + Windows Desktop Toast)
+        notify_card = CardFrame(app.settings_inner, p, padding=(14, 12))
+        notify_card.pack(fill="x", pady=(12, 4))
+        self._cards.append(notify_card)
+        ttk.Label(notify_card.inner, text="通知推送中心（Cookie 失效 / 风控 / 待核对实时提醒，正文自动脱敏）", style="CardTitle.TLabel").pack(
+            anchor="w", pady=(0, 8)
+        )
+
+        g5 = ttk.Frame(notify_card.inner, style="Card.TFrame")
+        g5.pack(fill="x")
+        g5.columnconfigure(1, weight=1)
+        g5.columnconfigure(3, weight=1)
+
+        app.var_notify_enabled = tk.BooleanVar(value=False)
+        app.var_notify_channel = tk.StringVar(value="generic")
+        app.var_notify_webhook = tk.StringVar(value="")
+        app.var_notify_secret = tk.StringVar(value="")
+        app.var_notify_auth = tk.BooleanVar(value=True)
+        app.var_notify_risk = tk.BooleanVar(value=True)
+        app.var_notify_verify = tk.BooleanVar(value=True)
+        app.var_notify_fail = tk.BooleanVar(value=True)
+        app.var_notify_success = tk.BooleanVar(value=False)
+        app.var_notify_cooldown = tk.StringVar(value="30")
+
+        ttk.Checkbutton(
+            g5,
+            text="启用通知推送 (notify.enabled)",
+            variable=app.var_notify_enabled,
+            style="Card.TCheckbutton",
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=4)
+        ttk.Label(g5, text="推送渠道:", style="CardSub.TLabel").grid(row=0, column=2, sticky="w", pady=4, padx=(12, 8))
+        ttk.Combobox(
+            g5,
+            textvariable=app.var_notify_channel,
+            values=("generic", "feishu", "dingtalk", "wecom", "pushplus", "serverchan", "windows"),
+            state="readonly",
+            width=14,
+        ).grid(row=0, column=3, sticky="w", pady=4)
+
+        ttk.Label(g5, text="Webhook URL:", style="CardSub.TLabel").grid(row=1, column=0, sticky="w", pady=4, padx=(0, 8))
+        ttk.Entry(g5, textvariable=app.var_notify_webhook).grid(row=1, column=1, columnspan=3, sticky="ew", pady=4)
+
+        ttk.Label(g5, text="Secret / Token:", style="CardSub.TLabel").grid(row=2, column=0, sticky="w", pady=4, padx=(0, 8))
+        ttk.Entry(g5, textvariable=app.var_notify_secret, show="*").grid(row=2, column=1, sticky="ew", pady=4)
+        ttk.Label(g5, text="告警冷却 (分钟):", style="CardSub.TLabel").grid(row=2, column=2, sticky="w", pady=4, padx=(12, 8))
+        ttk.Entry(g5, textvariable=app.var_notify_cooldown, width=10).grid(row=2, column=3, sticky="w", pady=4)
+
+        evt_row = ttk.Frame(notify_card.inner, style="Card.TFrame")
+        evt_row.pack(fill="x", pady=(6, 0))
+        for label, var in (
+            ("登录失效", app.var_notify_auth),
+            ("风控拦截", app.var_notify_risk),
+            ("结果待核对", app.var_notify_verify),
+            ("部分/失败", app.var_notify_fail),
+            ("完成摘要", app.var_notify_success),
+        ):
+            ttk.Checkbutton(evt_row, text=label, variable=var, style="Card.TCheckbutton").pack(side="left", padx=(0, 12))
+        ttk.Button(
+            evt_row,
+            text="发送测试通知",
+            style="Compact.TButton",
+            command=app.controller.send_test_notification_async,
+        ).pack(side="right")
 
         # Pinned bottom save bar
         save_bar = ttk.Frame(self, style="App.TFrame")

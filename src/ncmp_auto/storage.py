@@ -105,6 +105,14 @@ class ProgressStore:
     def get_account_period_score(self, user_id: str | None = None) -> tuple[float | None, int | None]:
         return self.state_store.get_account_period_score(user_id)
 
+    def get_period_score_samples(
+        self,
+        user_id: str | None,
+        *,
+        period_index: int | None = None,
+    ) -> list[dict[str, Any]]:
+        return self.state_store.get_period_score_samples(user_id, period_index=period_index)
+
     def get_account_weekly_score_for_week(self, user_id: str | None, week_id: str) -> float | None:
         return self.state_store.get_account_weekly_score_for_week(user_id, week_id)
 

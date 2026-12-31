@@ -80,6 +80,51 @@ class TestTargetPlanner(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan_period_for_target(WEEKS, today_str=WEEKS[0][0], target_score=0, current_score=0, daily_pts=10)
 
+    def test_observed_daily_rate_and_dynamic_replan_status(self) -> None:
+        from ncmp_auto.target_planner import estimate_observed_daily_pts, evaluate_target_progress
+
+        # Single sample -> insufficient, never fabricate
+        one = estimate_observed_daily_pts(
+            [{"date": WEEKS[0][0], "period_index": 5, "score": 20.0}],
+            completed_dates={WEEKS[0][0]},
+            period_index=5,
+        )
+        self.assertIsNone(one.rate)
+        self.assertIn("样本不足", one.source_label)
+
+        # Two samples across 2 completed days with +40 pts -> 20.0 pts/day
+        obs = estimate_observed_daily_pts(
+            [
+                {"date": WEEKS[0][0], "period_index": 5, "score": 20.0},
+                {"date": WEEKS[0][2], "period_index": 5, "score": 60.0},
+                {"date": WEEKS[0][2], "period_index": 4, "score": 999.0},  # other period ignored
+            ],
+            completed_dates={WEEKS[0][0], WEEKS[0][1], WEEKS[0][2]},
+            period_index=5,
+        )
+        self.assertEqual(obs.rate, 20.0)
+        self.assertEqual(obs.completed_days_between, 2)
+        self.assertIn("本期实测 20 分/天", obs.source_label)
+
+        # Falling behind because too many remaining days are marked auto_skip triggers needs_replan
+        today = WEEKS[2][0]
+        eff_plan = {d: "auto_skip" for wk in WEEKS[2:] for d in wk}
+        prog = evaluate_target_progress(
+            WEEKS,
+            today_str=today,
+            target_score=340,
+            current_score=200,
+            score_source="官方本期积分",
+            daily_pts=20.0,
+            completed_dates=set(),
+            effective_plan=eff_plan,
+        )
+        self.assertFalse(prog.on_track)
+        self.assertTrue(prog.feasible)
+        self.assertTrue(prog.needs_replan)
+        self.assertEqual(prog.remaining_days, 14)
+        self.assertEqual(prog.planned_rate_days, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

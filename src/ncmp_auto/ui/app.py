@@ -24,6 +24,7 @@ from ..api import (
     sanitize_inspect_payload,
 )
 from ..config import (
+    PRESET_BY_KEY,
     AppConfig,
     CookieAccount,
     apply_validated_updates,
@@ -31,6 +32,7 @@ from ..config import (
     load_config,
     mask_secret,
     resolve_account_scope,
+    resolve_effective_target_score,
     save_app_config,
     switch_cookie_account,
     upsert_cookie_account,
@@ -66,7 +68,7 @@ from ..storage import (
 )
 from ..strategy import RatingStrategy
 from .controller import AppController
-from .dialogs import CookieLoginDialog, CookieManagerDialog, QrLoginDialog
+from .dialogs import CookieLoginDialog, CookieManagerDialog, OnboardingWizardDialog, QrLoginDialog
 from .lifecycle import QueueLogHandler, TimerRegistry, UiDispatcher, safe_copy
 from .pages import (
     AccountsPage,
@@ -168,6 +170,7 @@ class NcmpGuiApp:
         self.store = ProgressStore(self.cfg.storage.data_dir)
         self.prefs = load_ui_prefs(self.cfg.storage.data_dir)
         self._state_blocked = False
+        self._active_recovery_kind = ""
         self._ensure_initial_account_in_memory()
 
         self._header_account_id_map: dict[str, str] = {}
@@ -226,6 +229,8 @@ class NcmpGuiApp:
         self._refresh_stats_view(force=True)
         self._bind_settings_mousewheel()
         self._poll_log_queue()
+        if self._state_blocked:
+            self._show_recovery_for("state_blocked", "本地状态文件 state.json 处于异常锁定状态，请前往诊断中心恢复备份或重置。")
 
         # Defer schedule query & geometry persistence until initial layout settles
         self._sched_after_id = self._timers.schedule(
@@ -234,6 +239,8 @@ class NcmpGuiApp:
             lambda: self.schedule_page.refresh_schedule_async(silent=True) if not self._destroyed else None,
         )
         self._timers.schedule("geom_ready", 400, self._mark_geom_ready)
+        if not self.auto_run and not self._state_blocked and not self.cfg.auth.music_u and not self.prefs.skip_onboarding:
+            self._timers.schedule("onboarding_init", 260, self._maybe_show_onboarding_on_start)
         if self.auto_run:
             self._autorun_after_id = self._timers.schedule(
                 "autorun",
@@ -677,6 +684,16 @@ class NcmpGuiApp:
             self.var_enable_multi_dim,
             self.var_multi_dim_prob,
             self.var_multi_dim_names,
+            self.var_notify_enabled,
+            self.var_notify_channel,
+            self.var_notify_webhook,
+            self.var_notify_secret,
+            self.var_notify_auth,
+            self.var_notify_risk,
+            self.var_notify_verify,
+            self.var_notify_fail,
+            self.var_notify_success,
+            self.var_notify_cooldown,
         )
         for var in tracked_vars:
             var.trace_add("write", lambda *_: self._on_config_var_changed())
@@ -938,6 +955,18 @@ class NcmpGuiApp:
             self.var_multi_dim_prob.set(f"{strat.multi_dim_prob:g}")
             self.var_multi_dim_names.set(", ".join(strat.multi_dimension_names or ["词曲", "编曲", "演唱"]))
 
+            ntf = self.cfg.notify
+            self.var_notify_enabled.set(ntf.enabled)
+            self.var_notify_channel.set(ntf.channel_type)
+            self.var_notify_webhook.set(ntf.webhook_url)
+            self.var_notify_secret.set(ntf.secret)
+            self.var_notify_auth.set(ntf.on_auth_expired)
+            self.var_notify_risk.set(ntf.on_risk_control)
+            self.var_notify_verify.set(ntf.on_needs_verify)
+            self.var_notify_fail.set(ntf.on_partial_or_fail)
+            self.var_notify_success.set(ntf.on_success_summary)
+            self.var_notify_cooldown.set(f"{ntf.cooldown_minutes:g}")
+
             self.quick_dry_run.set(strat.dry_run)
             self.quick_extra.set(strat.enable_extra)
             self.quick_refresh.set(self.cfg.auth.auto_refresh)
@@ -989,7 +1018,132 @@ class NcmpGuiApp:
                 "multi_dim_prob": float(self.var_multi_dim_prob.get().strip() or "0"),
                 "multi_dimension_names": parsed_dims or ["词曲", "编曲", "演唱"],
             },
+            notify_updates={
+                "enabled": bool(self.var_notify_enabled.get()),
+                "channel_type": self.var_notify_channel.get().strip().lower() or "generic",
+                "webhook_url": self.var_notify_webhook.get().strip(),
+                "secret": self.var_notify_secret.get().strip(),
+                "on_auth_expired": bool(self.var_notify_auth.get()),
+                "on_risk_control": bool(self.var_notify_risk.get()),
+                "on_needs_verify": bool(self.var_notify_verify.get()),
+                "on_partial_or_fail": bool(self.var_notify_fail.get()),
+                "on_success_summary": bool(self.var_notify_success.get()),
+                "cooldown_minutes": float(self.var_notify_cooldown.get().strip() or "0"),
+            },
         )
+
+    def apply_strategy_preset_to_form(self, preset_key: str, *, target_override: float | None = None) -> bool:
+        """Populate Settings form controls from a built-in preset and mark config dirty."""
+        preset = PRESET_BY_KEY.get(preset_key)
+        if preset is None:
+            return False
+        vals = preset.values
+        self.var_enable_extra.set(bool(vals["enable_extra"]))
+        self.var_base_limit.set(int(vals["base_daily_limit"]))
+        self.var_extra_limit.set(int(vals["extra_daily_limit"]))
+        self.var_score_min.set(int(vals["score_min"]))
+        self.var_score_max.set(int(vals["score_max"]))
+        weights = vals.get("score_weights")
+        self.var_score_weights.set(", ".join(f"{w:g}" for w in weights) if weights else "")
+        self.var_delay_min.set(f"{vals['delay_min_sec']:g}")
+        self.var_delay_max.set(f"{vals['delay_max_sec']:g}")
+        self.var_first_delay.set(bool(vals["first_delay_enabled"]))
+        self.var_shuffle_works.set(bool(vals["shuffle_works"]))
+        self.var_long_pause_prob.set(f"{vals['long_pause_prob']:g}")
+        self.var_max_streak.set(int(vals["max_consecutive_same_score"]))
+        self.var_cooldown_hours.set(f"{vals['risk_cooldown_hours']:g}")
+        self.var_random_skip_enabled.set(bool(vals["random_skip_enabled"]))
+        self.var_random_skip_prob.set(f"{vals['random_skip_prob']:g}")
+        self.var_max_skip_week.set(int(vals["max_skip_days_per_week"]))
+        tgt = float(target_override) if (target_override is not None and target_override > 0) else float(vals["target_period_score"])
+        self.var_target_period_score.set(f"{tgt:g}")
+        self.var_enable_multi_dim.set(bool(vals["enable_multi_dimension"]))
+        self._set_settings_dirty(True)
+        self.show_toast(f"已填充预设「{preset.label}」，请点击保存配置生效", tone="info")
+        return True
+
+    def _maybe_show_onboarding_on_start(self) -> None:
+        if self._destroyed or self.prefs.skip_onboarding or self.cfg.auth.music_u:
+            return
+        try:
+            if not self.root.winfo_viewable():
+                return
+        except tk.TclError:
+            return
+        self.open_onboarding_wizard()
+
+    def open_onboarding_wizard(self) -> OnboardingWizardDialog:
+        def _set_skip(val: bool) -> None:
+            self.prefs.skip_onboarding = bool(val)
+            save_ui_prefs(self.cfg.storage.data_dir, self.prefs)
+
+        return OnboardingWizardDialog(
+            self.root,
+            palette=self.palette,
+            initial_target=resolve_effective_target_score(self.cfg),
+            skip_default=self.prefs.skip_onboarding,
+            on_import_cookie=self._open_cookie_login,
+            on_paste_cookie=lambda: self.show_page("accounts"),
+            on_apply_preset=lambda key, tgt: self.apply_strategy_preset_to_form(key, target_override=tgt),
+            on_run_sim=self._start_offline_sim_async,
+            on_skip_changed=_set_skip,
+        )
+
+    def _clear_recovery_banner(self) -> None:
+        self._active_recovery_kind = ""
+        self.dashboard_page.set_recovery_banner(False)
+
+    def _show_recovery_for(self, kind: str, detail: str) -> None:
+        import webbrowser
+
+        self._active_recovery_kind = kind
+        short = (detail or "").strip().replace("\n", " ")
+        if len(short) > 130:
+            short = short[:130] + "..."
+        if kind == "auth_expired":
+            self.dashboard_page.set_recovery_banner(
+                True,
+                badge="登录失效",
+                detail=short or "Cookie 已失效，请重新提取登录。",
+                tone="danger",
+                actions=[
+                    ("重新提取 Cookie", self._open_cookie_login),
+                    ("前往账号管理", lambda: self.show_page("accounts")),
+                ],
+            )
+        elif kind in {"risk_control", "risk_cooldown"}:
+            self.dashboard_page.set_recovery_banner(
+                True,
+                badge="风控保护",
+                detail=short or "已触发风控或处于冷却保护期，请勿高频重试。",
+                tone="danger",
+                actions=[
+                    ("查看诊断与冷却", lambda: self.show_page("diagnostics")),
+                    ("前往评定日历", lambda: self.show_page("calendar")),
+                ],
+            )
+        elif kind == "needs_verify":
+            self.dashboard_page.set_recovery_banner(
+                True,
+                badge="结果待核对",
+                detail=short or "写入结果未知，请前往官网人工核对后再继续。",
+                tone="danger",
+                actions=[
+                    ("复制待核对信息", lambda d=detail: (safe_copy(self.root, d, show_popup=False), self.show_toast("已复制待核对提示", tone="success"))),
+                    ("前往历史记录", lambda: self.show_page("history")),
+                    ("打开官网核对", lambda: webbrowser.open("https://music.163.com/")),
+                ],
+            )
+        elif kind == "state_blocked":
+            self.dashboard_page.set_recovery_banner(
+                True,
+                badge="状态异常",
+                detail=short or "state.json 损坏或无权限，请前往诊断中心恢复。",
+                tone="danger",
+                actions=[("前往诊断中心恢复", lambda: self.show_page("diagnostics"))],
+            )
+        else:
+            self._clear_recovery_banner()
 
     def _save_settings_action(self) -> bool:
         mb = _gui_attr("messagebox", messagebox)
@@ -1129,17 +1283,44 @@ class NcmpGuiApp:
         if self._state_blocked:
             self.card_weekly_var.set("暂无数据")
             self.card_period_var.set("暂无数据")
+            self.card_period_sub_var.set("状态文件异常")
             return
         scope = resolve_account_scope(self.cfg)
         uid = scope.record_user_id
+        target_pts = resolve_effective_target_score(self.cfg)
         if uid and not scope.strict_empty:
             ws = self.store.get_account_weekly_score_for_week(uid, get_week_id())
             ps, _p_idx = self.store.get_account_period_score(uid)
             self.card_weekly_var.set(f"{ws:g}" if ws is not None else "暂无数据")
-            self.card_period_var.set(f"{ps:g}" if ps is not None else "暂无数据")
+            if ps is not None:
+                self.card_period_var.set(f"{ps:g}")
+                gap = target_pts - ps
+                self.card_period_sub_var.set(
+                    f"目标 {target_pts:g} 分 · 已达标 ✓"
+                    if gap <= 0
+                    else f"距目标 {target_pts:g} 分差 {gap:g} 分"
+                )
+            else:
+                self.card_period_var.set("暂无数据")
+                self.card_period_sub_var.set(f"目标 {target_pts:g} 分 · 待同步")
         else:
             self.card_weekly_var.set("暂无数据")
             self.card_period_var.set("暂无数据")
+            self.card_period_sub_var.set(f"目标 {target_pts:g} 分")
+
+        if not self._running:
+            try:
+                cd = self.store.get_active_risk_cooldown(uid, strict_empty=scope.strict_empty)
+            except StorageError:
+                cd = None
+            if cd is not None and self._active_recovery_kind in {"", "risk_cooldown"}:
+                _cd_uid, until_cst, reason = cd
+                self._show_recovery_for(
+                    "risk_cooldown",
+                    f"当前处于风控冷却保护期（至 {until_cst} UTC+8）：{reason or '暂停自动请求'}",
+                )
+            elif cd is None and self._active_recovery_kind == "risk_cooldown":
+                self._clear_recovery_banner()
 
     def _on_header_account_selected(self, _event: object | None = None) -> None:
         if self._running:
@@ -1176,6 +1357,8 @@ class NcmpGuiApp:
             )
         if reset_cards:
             self.card_base_var.set("待检查")
+            if not self._state_blocked:
+                self._clear_recovery_banner()
             self._refresh_dashboard_cards()
         self.accounts_page.refresh_table()
         self._refresh_stats_view(force=True)
@@ -1332,12 +1515,19 @@ class NcmpGuiApp:
         self.stop_btn.config(state="normal" if running else "disabled")
         self.header_account_combo.config(state="disabled" if (running or not self.cfg.accounts) else "readonly")
 
+    def _close_cached_client(self) -> None:
+        if self._client_cache is not None:
+            _key, old_client = self._client_cache
+            self._client_cache = None
+            old_client.close()
+
     def _build_client(self, stop_event: threading.Event | None = None) -> NeteasePartnerClient:
         key = (self.cfg.auth.music_u.strip(), self.cfg.auth.csrf.strip())
         if stop_event is None and self._client_cache is not None and self._client_cache[0] == key:
             return self._client_cache[1]
         client = NeteasePartnerClient(api_config=self.cfg.api, music_u=key[0], csrf=key[1], stop_event=stop_event)
         if stop_event is None:
+            self._close_cached_client()
             self._client_cache = (key, client)
         return client
 
@@ -1414,6 +1604,7 @@ class NcmpGuiApp:
     def _on_auth_status_error(self, title: str, message: str, state_label: str) -> None:
         self.header_status_badge_var.set(state_label)
         self.header_status_badge.set_tone("danger", self.palette)
+        self._show_recovery_for("risk_control" if "风控" in state_label or "风控" in title else "auth_expired", message)
         self._on_simple_error(title, message, state_label)
 
     def _refresh_cookie_async(self) -> None:
@@ -1469,9 +1660,17 @@ class NcmpGuiApp:
             self.progress_pct_var.set("100%")
         self.progress_var.set(batch.message)
 
+        has_risk = batch.exit_code == EXIT_RISK_CONTROL or any(
+            s.exit_code == EXIT_RISK_CONTROL or s.cooldown_blocked for s in batch.summaries
+        )
+        has_auth = batch.exit_code == EXIT_AUTH_EXPIRED or any(
+            s.exit_code == EXIT_AUTH_EXPIRED for s in batch.summaries
+        )
+
         if batch.needs_manual_verify or batch.outcome == OUTCOME_NEEDS_VERIFY:
             self._set_busy(False, "结果待核对")
             self.dashboard_page.set_last_run_result("结果待核对", "danger", batch.message, ts)
+            self._show_recovery_for("needs_verify", batch.message)
             mb.showerror("结果待核对（已停止）", batch.message, parent=self.root)
         elif batch.lock_blocked:
             self._set_busy(False, "已有任务运行")
@@ -1483,24 +1682,40 @@ class NcmpGuiApp:
         elif batch.outcome == OUTCOME_PARTIAL_SUCCESS:
             self._set_busy(False, "部分成功")
             self.dashboard_page.set_last_run_result("部分成功", "warning", batch.message, ts)
+            if has_risk:
+                self._show_recovery_for("risk_control", batch.message)
+            elif has_auth:
+                self._show_recovery_for("auth_expired", batch.message)
             mb.showwarning("多账号部分成功", batch.message, parent=self.root)
         elif batch.outcome == OUTCOME_PROTECTED_STOP:
             self._set_busy(False, "保护性中止")
             self.dashboard_page.set_last_run_result("保护性中止", "warning", batch.message, ts)
+            if has_risk:
+                self._show_recovery_for("risk_control", batch.message)
+            elif has_auth:
+                self._show_recovery_for("auth_expired", batch.message)
             mb.showwarning("保护性中止", batch.message, parent=self.root)
         elif batch.exit_code != 0 or batch.outcome == OUTCOME_FAILED:
             self._set_busy(False, "执行失败")
             self.dashboard_page.set_last_run_result("执行失败", "danger", batch.message, ts)
+            if has_risk:
+                self._show_recovery_for("risk_control", batch.message)
+            elif has_auth:
+                self._show_recovery_for("auth_expired", batch.message)
             mb.showerror("多账号执行异常", batch.message, parent=self.root)
         elif batch.outcome == OUTCOME_SKIPPED:
             self._set_busy(False, "今日休息跳过")
             self.dashboard_page.set_last_run_result("计划跳过", "info", batch.message, ts)
+            self._clear_recovery_banner()
+            self._refresh_dashboard_cards()
             if bool(self.quick_auto_close.get()):
                 logger.info("全部账号按计划休息跳过，5 秒后将自动关闭窗口")
                 self._tick_auto_close(5)
         else:
             self._set_busy(False, "已完成")
             self.dashboard_page.set_last_run_result("执行成功", "success", batch.message, ts)
+            self._clear_recovery_banner()
+            self._refresh_dashboard_cards()
             self.show_toast("多账号任务已完成", tone="success")
             if bool(self.quick_auto_close.get()) and batch.error_accounts == 0:
                 logger.info("多账号任务已完成，5 秒后将自动关闭窗口（取消勾选“完成后自动关闭”可中止关闭）")
@@ -1603,6 +1818,7 @@ class NcmpGuiApp:
         elif summary.needs_manual_verify or summary.outcome == OUTCOME_NEEDS_VERIFY or summary.exit_code == EXIT_NEEDS_VERIFY:
             self._set_busy(False, "结果待核对")
             self.dashboard_page.set_last_run_result("结果待核对", "danger", msg_text, ts)
+            self._show_recovery_for("needs_verify", msg_text)
             mb.showerror("结果待核对（已停止）", msg_text, parent=self.root)
         elif summary.lock_blocked or summary.exit_code == EXIT_LOCKED:
             self._set_busy(False, "已有任务运行")
@@ -1611,6 +1827,7 @@ class NcmpGuiApp:
         elif summary.skipped_by_plan or summary.outcome == OUTCOME_SKIPPED:
             self._set_busy(False, "今日休息跳过")
             self.dashboard_page.set_last_run_result("计划跳过", "info", msg_text, ts)
+            self._clear_recovery_banner()
             if bool(self.quick_auto_close.get()):
                 logger.info("今日按计划休息跳过，5 秒后将自动关闭窗口")
                 self._tick_auto_close(5)
@@ -1619,12 +1836,14 @@ class NcmpGuiApp:
             self.header_status_badge_var.set("登录失效")
             self.header_status_badge.set_tone("danger", self.palette)
             self.dashboard_page.set_last_run_result("登录失效", "danger", msg_text, ts)
+            self._show_recovery_for("auth_expired", msg_text)
             mb.showerror("登录态失效", msg_text, parent=self.root)
         elif summary.exit_code == EXIT_RISK_CONTROL:
             self._set_busy(False, "触发风控")
             self.header_status_badge_var.set("触发风控")
             self.header_status_badge.set_tone("danger", self.palette)
             self.dashboard_page.set_last_run_result("触发风控", "danger", msg_text, ts)
+            self._show_recovery_for("risk_control", msg_text)
             mb.showerror("触发风控拦截", msg_text, parent=self.root)
         elif summary.circuit_broken or summary.outcome == OUTCOME_PROTECTED_STOP:
             self._set_busy(False, "保护性中止")
@@ -1642,6 +1861,8 @@ class NcmpGuiApp:
             label = "演练完成" if summary.dry_run else "已完成"
             self._set_busy(False, label)
             self.dashboard_page.set_last_run_result(label, "success", msg_text, ts)
+            self._clear_recovery_banner()
+            self._refresh_dashboard_cards()
             self.show_toast(f"{label}：{summary.base_submitted} 基础 / {summary.extra_submitted} 额外", tone="success")
             if bool(self.quick_auto_close.get()):
                 logger.info("任务已完成，5 秒后将自动关闭窗口（取消勾选“完成后自动关闭”可中止关闭）")
@@ -1669,6 +1890,7 @@ class NcmpGuiApp:
         self._destroyed = True
         if self._stop_event is not None:
             self._stop_event.set()
+        self._close_cached_client()
         self._capture_window_geometry()
         self._save_prefs()
 

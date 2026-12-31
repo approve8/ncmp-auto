@@ -8,6 +8,11 @@ from typing import Any
 from .models import AppConfig
 
 
+VALID_NOTIFY_CHANNELS = frozenset(
+    {"generic", "feishu", "dingtalk", "wecom", "pushplus", "serverchan", "windows"}
+)
+
+
 def snapshot_config(cfg: AppConfig) -> AppConfig:
     """Return an isolated deep copy of `cfg` safe for background execution threads."""
     return copy.deepcopy(cfg)
@@ -38,6 +43,14 @@ def validate_config(cfg: AppConfig) -> AppConfig:
         raise ValueError("strategy.target_period_score 必须大于 0")
     if not (0.0 <= float(candidate.strategy.multi_dim_prob) <= 1.0):
         raise ValueError("strategy.multi_dim_prob 必须在 0~1 之间")
+    ch = str(candidate.notify.channel_type or "").strip().lower()
+    if ch not in VALID_NOTIFY_CHANNELS:
+        raise ValueError(f"不支持的通知渠道: {candidate.notify.channel_type!r}")
+    candidate.notify.channel_type = ch
+    if int(candidate.notify.timeout_sec) <= 0:
+        raise ValueError("notify.timeout_sec 必须大于 0")
+    if float(candidate.notify.cooldown_minutes) < 0:
+        raise ValueError("notify.cooldown_minutes 不能为负数")
 
     # Delegate score range, weights, and delay constraint checks to RatingStrategy on the copy.
     from ..strategy import RatingStrategy
@@ -52,6 +65,7 @@ def apply_validated_updates(
     auth_updates: dict[str, Any] | None = None,
     strategy_updates: dict[str, Any] | None = None,
     api_updates: dict[str, Any] | None = None,
+    notify_updates: dict[str, Any] | None = None,
 ) -> AppConfig:
     """Apply updates onto an isolated copy, validate strictly, and leave `base_cfg` untouched."""
     candidate = snapshot_config(base_cfg)
@@ -67,4 +81,8 @@ def apply_validated_updates(
         for key, value in api_updates.items():
             if hasattr(candidate.api, key):
                 setattr(candidate.api, key, value)
+    if notify_updates:
+        for key, value in notify_updates.items():
+            if hasattr(candidate.notify, key):
+                setattr(candidate.notify, key, value)
     return validate_config(candidate)

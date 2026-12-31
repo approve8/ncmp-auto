@@ -40,7 +40,30 @@ __all__ = [
 ]
 
 
+_CLI_SUBCOMMANDS = frozenset(
+    {
+        "run",
+        "login",
+        "refresh",
+        "status",
+        "accounts",
+        "stats",
+        "inspect",
+        "gui",
+        "autostart",
+        "schedule",
+        "state-recover",
+        "notify-test",
+    }
+)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
+    eff_argv = list(sys.argv[1:] if argv is None else argv)
+    if eff_argv and eff_argv[0] in _CLI_SUBCOMMANDS:
+        from .cli import main as cli_main
+
+        return cli_main(eff_argv)
     parser = argparse.ArgumentParser(prog="ncmp-auto-gui", description="网易云音乐-音乐合伙人桌面图形界面")
     parser.add_argument("--config", default=None, help="配置文件路径（默认: config/setting.yaml）")
     parser.add_argument("--debug", action="store_true", help="启用 DEBUG 级别日志")
@@ -48,7 +71,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--auto-close", action="store_true", help="任务正常完成后自动关闭窗口")
     parser.add_argument("--startup-delay", type=int, default=0, help="自启后等待联网秒数（默认 0）")
     parser.add_argument("--all-accounts", action="store_true", help="启动后顺序评定全部已保存账号")
-    args = parser.parse_args(argv)
+    args = parser.parse_args(eff_argv)
     return launch_gui(
         config_path=args.config,
         debug=args.debug,

@@ -1,12 +1,18 @@
 # Sensitive local config & credentials
 config/setting.yaml
 config/setting.json
+config/setting.*.yaml
+!config/setting.example.yaml
+config/*.local.yaml
+config/*.bak
 .env
+.env.*
 
-# Runtime outputs
+# Runtime outputs & manual archives
 data/
 logs/
 *.png
+*.zip
 
 # Python caches & virtual environments
 __pycache__/

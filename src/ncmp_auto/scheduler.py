@@ -68,8 +68,15 @@ def validate_daily_time(daily_time: str) -> tuple[int, int]:
     return hour, minute
 
 
+def is_frozen_bundle() -> bool:
+    """Return True when running from a PyInstaller frozen executable."""
+    return bool(getattr(sys, "frozen", False))
+
+
 def resolve_silent_python(executable: str | None = None) -> Path:
-    """Prefer sibling `pythonw.exe` so scheduled runs do not flash a console window."""
+    """Prefer sibling `pythonw.exe` in source mode, or the exe itself in frozen mode."""
+    if executable is None and is_frozen_bundle():
+        return Path(sys.executable).resolve()
     py_path = Path(executable or sys.executable).resolve()
     sibling_w = py_path.with_name("pythonw.exe")
     if sibling_w.is_file():
@@ -78,7 +85,9 @@ def resolve_silent_python(executable: str | None = None) -> Path:
 
 
 def default_project_dir() -> Path:
-    """Return the repository root directory containing `main.py`."""
+    """Return the repository root directory (or executable folder when frozen)."""
+    if is_frozen_bundle():
+        return Path(sys.executable).resolve().parent
     return Path(__file__).resolve().parents[2]
 
 
@@ -91,15 +100,20 @@ def build_task_xml(
     config_path: Path | None = None,
     catch_up_missed: bool = True,
     all_accounts: bool = False,
+    frozen: bool | None = None,
 ) -> str:
     """Build Windows Task Scheduler 1.2 XML for a least-privilege daily silent run."""
     hour, minute = validate_daily_time(daily_time)
     today_str = now_cst().strftime("%Y-%m-%d")
     start_boundary = f"{today_str}T{hour:02d}:{minute:02d}:00"
 
-    main_script = (project_dir / "main.py").resolve()
+    use_frozen = is_frozen_bundle() if frozen is None else bool(frozen)
     safe_jitter = max(0, int(jitter_sec))
-    arg_parts = [f'"{main_script}"', "run", "--jitter", str(safe_jitter)]
+    if use_frozen:
+        arg_parts = ["run", "--jitter", str(safe_jitter)]
+    else:
+        main_script = (project_dir / "main.py").resolve()
+        arg_parts = [f'"{main_script}"', "run", "--jitter", str(safe_jitter)]
     if all_accounts:
         arg_parts.append(_ALL_ACCOUNTS_FLAG)
     if config_path is not None:
@@ -340,15 +354,24 @@ def build_autostart_command(
     project_dir: Path | None = None,
     pythonw_path: Path | None = None,
     config_path: Path | None = None,
+    frozen: bool | None = None,
 ) -> str:
     """Build the HKCU Run command line for logon autostart (`gui` or `silent` mode)."""
     if mode not in {"gui", "silent"}:
         raise ValueError(f"不支持的自启动模式：{mode!r}（仅支持 'gui' 或 'silent'）")
     proj = (project_dir or default_project_dir()).resolve()
     pyw = (pythonw_path or resolve_silent_python()).resolve()
+    use_frozen = is_frozen_bundle() if frozen is None else bool(frozen)
     safe_delay = max(0, int(delay_sec))
 
-    if mode == "gui":
+    if use_frozen:
+        if mode == "gui":
+            parts = [f'"{pyw}"', "--auto-run", "--startup-delay", str(safe_delay)]
+            if auto_close:
+                parts.append("--auto-close")
+        else:
+            parts = [f'"{pyw}"', "run", "--jitter", str(safe_delay)]
+    elif mode == "gui":
         launcher = (proj / "gui.pyw").resolve()
         parts = [f'"{pyw}"', f'"{launcher}"', "--auto-run", "--startup-delay", str(safe_delay)]
         if auto_close:
@@ -372,7 +395,7 @@ def parse_autostart_command(command: str) -> AutostartStatus:
 
     lower = raw.lower()
     all_acc = _ALL_ACCOUNTS_FLAG in lower
-    if "gui.pyw" in lower:
+    if "gui.pyw" in lower or "--auto-run" in lower or "--startup-delay" in lower:
         delay_match = _STARTUP_DELAY_RE.search(raw)
         delay_sec = int(delay_match.group(1)) if delay_match else 0
         auto_close = "--auto-close" in lower
@@ -384,7 +407,7 @@ def parse_autostart_command(command: str) -> AutostartStatus:
             all_accounts=all_acc,
             command=raw,
         )
-    if "main.py" in lower:
+    if "main.py" in lower or re.search(r"(?:^|\s)run(?:\s|$)", lower):
         jitter_match = _JITTER_RE.search(raw)
         delay_sec = int(jitter_match.group(1)) if jitter_match else 0
         return AutostartStatus(

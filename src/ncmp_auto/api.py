@@ -134,16 +134,22 @@ class NeteasePartnerClient:
         self.music_u = music_u.strip()
         self.csrf = csrf.strip()
         self.stop_event = stop_event
-        if session is None:
-            self.session = requests.Session()
-            adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8)
-            self.session.mount("https://", adapter)
-            self.session.mount("http://", adapter)
+        self._owns_session = session is None
+        self._session_lock = threading.Lock()
+        self._thread_local = threading.local()
+        self._owned_sessions: list[requests.Session] = []
+        if self._owns_session:
+            self.session = self._new_owned_session()
+            self._primary_session: requests.Session | None = self.session
+            self._thread_local.session = self.session
         else:
-            self.session = session
-        self.session.headers.update(
+            self._primary_session = None
+            self.session = self._configure_session(session)
+
+    def _configure_session(self, sess: requests.Session) -> requests.Session:
+        sess.headers.update(
             {
-                "User-Agent": api_config.user_agent,
+                "User-Agent": self.api_config.user_agent,
                 "Referer": "https://music.163.com/",
                 "Origin": "https://music.163.com",
                 "Accept": "*/*",
@@ -151,19 +157,70 @@ class NeteasePartnerClient:
                 "Content-Type": "application/x-www-form-urlencoded",
             }
         )
-        self.set_cookies(self.music_u, self.csrf)
+        if self.music_u:
+            sess.cookies.set("MUSIC_U", self.music_u, domain=".music.163.com")
+        if self.csrf:
+            sess.cookies.set("__csrf", self.csrf, domain=".music.163.com")
+        return sess
+
+    def _new_owned_session(self) -> requests.Session:
+        sess = requests.Session()
+        adapter = HTTPAdapter(pool_connections=4, pool_maxsize=4)
+        sess.mount("https://", adapter)
+        sess.mount("http://", adapter)
+        self._configure_session(sess)
+        with self._session_lock:
+            self._owned_sessions.append(sess)
+        return sess
+
+    def _get_session(self) -> requests.Session:
+        if not self._owns_session or self.session is not self._primary_session:
+            return self.session
+        sess = getattr(self._thread_local, "session", None)
+        if sess is None:
+            sess = self._new_owned_session()
+            self._thread_local.session = sess
+        return sess
+
+    def close(self) -> None:
+        if not self._owns_session:
+            return
+        with self._session_lock:
+            sessions = list(self._owned_sessions)
+            self._owned_sessions.clear()
+        self._thread_local.__dict__.clear()
+        for sess in sessions:
+            try:
+                sess.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> "NeteasePartnerClient":
+        return self
+
+    def __exit__(self, _exc_type: Any, _exc: Any, _tb: Any) -> None:
+        self.close()
 
     def set_cookies(self, music_u: str, csrf: str) -> None:
         self.music_u = music_u.strip()
         self.csrf = csrf.strip()
-        if self.music_u:
-            self.session.cookies.set("MUSIC_U", self.music_u, domain=".music.163.com")
-        if self.csrf:
-            self.session.cookies.set("__csrf", self.csrf, domain=".music.163.com")
+        if self._owns_session:
+            with self._session_lock:
+                targets = list(self._owned_sessions)
+            if self.session is not self._primary_session and self.session not in targets:
+                targets.append(self.session)
+        else:
+            targets = [self.session]
+        for sess in targets:
+            if self.music_u:
+                sess.cookies.set("MUSIC_U", self.music_u, domain=".music.163.com")
+            if self.csrf:
+                sess.cookies.set("__csrf", self.csrf, domain=".music.163.com")
 
     def _current_cookie_pair(self, fallback_headers: Any = None) -> tuple[str, str]:
-        music_u = self.session.cookies.get("MUSIC_U") or ""
-        csrf = self.session.cookies.get("__csrf") or ""
+        sess = self._get_session()
+        music_u = sess.cookies.get("MUSIC_U") or ""
+        csrf = sess.cookies.get("__csrf") or ""
         if (not music_u or not csrf) and fallback_headers is not None:
             hdr_u, hdr_csrf = _extract_cookies_from_headers(fallback_headers)
             music_u = music_u or hdr_u
@@ -195,12 +252,13 @@ class NeteasePartnerClient:
         meta = write_meta or {}
         label = "GET" if method == "GET" else "请求"
 
+        sess = self._get_session()
         for attempt in range(max_retries + 1):
             try:
                 if method == "GET":
-                    resp = self.session.get(url, headers=extra_headers, timeout=self.api_config.timeout_sec)
+                    resp = sess.get(url, headers=extra_headers, timeout=self.api_config.timeout_sec)
                 else:
-                    resp = self.session.post(url, data=data, headers=extra_headers, timeout=self.api_config.timeout_sec)
+                    resp = sess.post(url, data=data, headers=extra_headers, timeout=self.api_config.timeout_sec)
             except requests.RequestException as exc:
                 last_error = exc
                 safe_err = redact_sensitive_text(str(exc))
@@ -319,10 +377,8 @@ class NeteasePartnerClient:
         elif code not in (200, None):
             logger.warning("刷新登录态返回非 200: code=%s, msg=%s", code, data.get("message") or data.get("msg"))
         new_u, new_csrf = self._current_cookie_pair(resp.headers)
-        if new_u:
-            self.music_u = new_u
-        if new_csrf:
-            self.csrf = new_csrf
+        if (new_u and new_u != self.music_u) or (new_csrf and new_csrf != self.csrf):
+            self.set_cookies(new_u or self.music_u, new_csrf or self.csrf)
         return self.music_u, self.csrf
 
     def create_qr_key(self) -> str:

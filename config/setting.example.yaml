@@ -102,6 +102,23 @@ logging:
   max_bytes: 2097152
   backup_count: 5
 
+notify:
+  # 通知推送中心（无人值守时第一时间感知 Cookie 失效 / 风控 / 待核对）
+  enabled: false
+  # 渠道：generic | feishu | dingtalk | wecom | pushplus | serverchan | windows
+  channel_type: "generic"
+  # 也可通过环境变量 NCM_NOTIFY_WEBHOOK / NCM_NOTIFY_SECRET 注入（不会写回 YAML）
+  webhook_url: ""
+  secret: ""
+  on_auth_expired: true
+  on_risk_control: true
+  on_needs_verify: true
+  on_partial_or_fail: true
+  on_success_summary: false
+  # 同账号同类型告警冷却去重分钟数
+  cooldown_minutes: 30
+  timeout_sec: 10
+
 # 多账号 Cookie 管理（由 GUI「管理 Cookie」弹窗或 `python main.py accounts` 自动维护，通常无需手动编辑）
 # active_account_id: ""
 # accounts: []

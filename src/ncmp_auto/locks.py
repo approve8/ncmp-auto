@@ -160,6 +160,42 @@ def _remove_holder_info(info_path: Path) -> None:
         pass
 
 
+def inspect_task_lock(data_dir: str | Path, *, lock_name: str = "ncmp_run.lock") -> dict[str, Any] | None:
+    """Probe OS lock state and auto-remove stale crash `.lock.info` metadata."""
+    base = Path(data_dir)
+    lock_path = base / lock_name
+    info_path = base / f"{lock_name}.info"
+    key = _lock_key(lock_path)
+
+    with _REGISTRY_LOCK:
+        in_proc = key in _ACTIVE_RUN_LOCKS
+    if in_proc:
+        return _read_holder_info(info_path) or {"pid": os.getpid(), "entry": "in-process"}
+
+    if not lock_path.is_file():
+        if info_path.is_file():
+            _remove_holder_info(info_path)
+        return None
+
+    try:
+        fd = _open_lock_fd(lock_path)
+    except OSError:
+        return _read_holder_info(info_path) or None
+
+    try:
+        if _try_os_lock(fd):
+            _os_unlock(fd)
+            if info_path.is_file():
+                _remove_holder_info(info_path)
+            return None
+        return _read_holder_info(info_path) or {"pid": "?", "entry": "external"}
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
 class TaskRunLock:
     """Non-blocking cross-process mutex preventing duplicate local task execution.
 
